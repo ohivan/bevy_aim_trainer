@@ -1,12 +1,15 @@
 mod benchmark_ui;
 mod benchmarks;
 mod bot_movement;
+mod crosshair;
 mod fps_counter;
 mod map_loader;
 mod player_camera;
 mod sce_parser;
 mod scenario_runtime;
 mod score_db;
+mod settings_ui;
+mod sound;
 mod steam_workshop;
 mod themes;
 
@@ -18,11 +21,14 @@ use bevy::window::{CursorGrabMode, CursorOptions, MonitorSelection, PresentMode,
 use benchmark_ui::BenchmarkUiPlugin;
 use benchmarks::BenchmarksPlugin;
 use bot_movement::BotMovementPlugin;
+use crosshair::CrosshairPlugin;
 use fps_counter::FpsCounterPlugin;
 use map_loader::MapLoaderPlugin;
 use player_camera::PlayerCameraPlugin;
 use scenario_runtime::ScenarioRuntimePlugin;
 use score_db::ScoreDbPlugin;
+use settings_ui::SettingsUiPlugin;
+use sound::SoundPlugin;
 use steam_workshop::SteamWorkshopPlugin;
 use themes::ThemePlugin;
 
@@ -57,7 +63,10 @@ fn main() {
             FpsCounterPlugin,
             BenchmarksPlugin::default(),
             ScoreDbPlugin::default(),
+            CrosshairPlugin::default(),
+            SoundPlugin::default(),
             BenchmarkUiPlugin,
+            SettingsUiPlugin::default(),
         ))
         .add_systems(Startup, setup_scene)
         .run();
@@ -68,14 +77,14 @@ fn main() {
 fn setup_scene(mut commands: Commands) {
     commands.insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
-        brightness: 450.0,
+        brightness: 220.0,
         affects_lightmapped_meshes: false,
     });
 
     commands.spawn((
         Name::new("Key Directional Light"),
         DirectionalLight {
-            illuminance: light_consts::lux::AMBIENT_DAYLIGHT,
+            illuminance: 4_000.0,
             shadow_maps_enabled: false,
             ..default()
         },
@@ -99,7 +108,15 @@ mod tests {
     use crate::bot_movement::{InterpolatedTranslation, UeCharacterMovement};
     use crate::fps_counter::{FpsCounterRoot, FpsCounterState, FpsCounterText};
     use crate::map_loader::{ActiveMapBounds, MapGeometryEntity};
-    use crate::player_camera::MouseSensitivity;
+    use crate::crosshair::{
+        CrosshairConfig, CrosshairImage, CrosshairRegistry, DEFAULT_DOT_CROSSHAIR_ID,
+    };
+    use crate::player_camera::{CameraFov, MouseSensitivity};
+    use bevy::audio::{AudioPlayer, AudioSource, PlaybackSettings, Volume};
+    use crate::settings_ui::{
+        CrosshairSelectButton, SettingsUiState, SoundSelectButton, SoundSlotSelectButton,
+    };
+    use crate::sound::{CombatSoundPlayback, NONE_SOUND_ID, SoundConfig, SoundRegistry, SoundSlot};
     use crate::sce_parser::{
         DEFAULT_SCENARIOS_DIR, HitboxShape, LoadedScenario, WeaponCategory, load_scenario_from_file,
     };
@@ -125,7 +142,10 @@ mod tests {
             FpsCounterPlugin,
             BenchmarksPlugin::default(),
             ScoreDbPlugin::in_memory(),
+            CrosshairPlugin::default(),
+            SoundPlugin::default(),
             BenchmarkUiPlugin,
+            SettingsUiPlugin::in_memory(),
         ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
             1.0 / 60.0,
@@ -1198,6 +1218,352 @@ mod tests {
                 srgba.green > 0.9 && srgba.red < 0.1,
                 "expected green hit override color, got {srgba:?}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_menu_toggles_with_f1_switches_crosshairs_and_updates_camera_fov() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // HUD displays `[F1] Settings` hint alongside `[Tab] Benchmarks`.
+        let hud_texts: Vec<String> = app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .map(|t| t.0.clone())
+            .collect();
+        assert!(hud_texts.iter().any(|t| t == "[F1] Settings"));
+
+        // Initially Default Dot is visible and CrosshairImage is hidden.
+        assert_eq!(
+            app.world().resource::<CrosshairConfig>().selected_id,
+            DEFAULT_DOT_CROSSHAIR_ID
+        );
+        let dot_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<CrosshairDot>>()
+            .single(app.world())
+            .expect("CrosshairDot");
+        let img_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<CrosshairImage>>()
+            .single(app.world())
+            .expect("CrosshairImage");
+        assert_eq!(dot_vis, Visibility::Visible);
+        assert_eq!(img_vis, Visibility::Hidden);
+
+        // Press F1 to open Settings Menu -> cursor unlocks & all 26 crosshair tiles spawn.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F1);
+        app.update();
+        assert!(app.world().resource::<SettingsUiState>().open);
+        let cursor = app
+            .world_mut()
+            .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window cursor");
+        assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+        assert!(cursor.visible);
+
+        let tile_count = app
+            .world_mut()
+            .query::<&CrosshairSelectButton>()
+            .iter(app.world())
+            .count();
+        let expected_count = app.world().resource::<CrosshairRegistry>().entries().len();
+        assert!(expected_count >= 26);
+        assert_eq!(tile_count, expected_count);
+
+        // Switch to `clover-ascended.png` at 1.5x scale and adjust FOV to 80°.
+        {
+            let mut cfg = app.world_mut().resource_mut::<CrosshairConfig>();
+            cfg.selected_id = "clover-ascended.png".to_string();
+            cfg.scale = 1.5;
+        }
+        app.world_mut().resource_mut::<CameraFov>().vertical_degrees = 80.0;
+        app.update();
+
+        let dot_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<CrosshairDot>>()
+            .single(app.world())
+            .expect("CrosshairDot");
+        let (img_vis, img_node, img_style) = app
+            .world_mut()
+            .query_filtered::<(&Visibility, &ImageNode, &Node), With<CrosshairImage>>()
+            .single(app.world())
+            .expect("CrosshairImage");
+        assert_eq!(dot_vis, Visibility::Hidden);
+        assert_eq!(*img_vis, Visibility::Visible);
+        let expected_handle = app
+            .world()
+            .resource::<CrosshairRegistry>()
+            .find_by_id("clover-ascended.png")
+            .unwrap()
+            .image
+            .clone()
+            .unwrap();
+        assert_eq!(img_node.image, expected_handle);
+        assert_eq!(img_style.width, Val::Px(75.0)); // 50 * 1.5
+        assert_eq!(img_style.height, Val::Px(75.0));
+
+        let proj = app
+            .world_mut()
+            .query_filtered::<&Projection, With<Camera3d>>()
+            .single(app.world())
+            .expect("Camera3d Projection");
+        if let Projection::Perspective(persp) = proj {
+            assert!((persp.fov - 80.0_f32.to_radians()).abs() < 1e-4);
+        } else {
+            panic!("expected PerspectiveProjection");
+        }
+
+        // Pressing Tab while Settings is open switches cleanly to Benchmarks.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F1);
+            keys.release(KeyCode::F1);
+            keys.press(KeyCode::Tab);
+        }
+        app.update();
+        assert!(!app.world().resource::<SettingsUiState>().open);
+        assert!(app.world().resource::<BenchmarkUiState>().open);
+
+        // Pressing F1 from Benchmarks closes Benchmarks and opens Settings; pressing F1 again resumes gameplay.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Tab);
+            keys.release(KeyCode::Tab);
+            keys.press(KeyCode::F1);
+        }
+        app.update();
+        assert!(app.world().resource::<SettingsUiState>().open);
+        assert!(!app.world().resource::<BenchmarkUiState>().open);
+
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F1);
+            keys.release(KeyCode::F1);
+            keys.press(KeyCode::F1);
+        }
+        app.update();
+        assert!(!app.world().resource::<SettingsUiState>().open);
+        let cursor = app
+            .world_mut()
+            .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window cursor");
+        assert_eq!(cursor.grab_mode, CursorGrabMode::Locked);
+        assert!(!cursor.visible);
+    }
+
+    #[test]
+    fn settings_sound_picker_and_combat_sound_playback_for_shoot_hit_kill() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // Open Settings Menu with F1 -> Audio & Sounds slot selectors and all sound tiles spawn.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F1);
+        app.update();
+
+        let slot_btn_count = app
+            .world_mut()
+            .query::<&SoundSlotSelectButton>()
+            .iter(app.world())
+            .count();
+        assert_eq!(slot_btn_count, 3, "expected Shoot, Hit, and Kill slot buttons");
+
+        let sound_tile_count = app
+            .world_mut()
+            .query::<&SoundSelectButton>()
+            .iter(app.world())
+            .count();
+        let expected_sounds = app.world().resource::<SoundRegistry>().entries().len();
+        assert!(expected_sounds >= 21, "expected None + 20 sounds in sounds/");
+        assert_eq!(sound_tile_count, expected_sounds);
+
+        // Close Settings Menu so gameplay shooting is active again.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F1);
+            keys.release(KeyCode::F1);
+            keys.press(KeyCode::F1);
+        }
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F1);
+            keys.release(KeyCode::F1);
+        }
+        assert!(!app.world().resource::<SettingsUiState>().open);
+
+        // Configure distinct sounds and volumes for Shooting, Hitting, and Killing.
+        {
+            let mut cfg = app.world_mut().resource_mut::<SoundConfig>();
+            cfg.shoot_sound_id = "saya_kick_deeper.ogg".to_string();
+            cfg.hit_sound_id = "osu-hit.wav".to_string();
+            cfg.kill_sound_id = "Bell2.ogg".to_string();
+            cfg.shoot_volume = 0.4;
+            cfg.hit_volume = 0.75;
+            cfg.kill_volume = 0.9;
+        }
+        let shoot_handle = app
+            .world()
+            .resource::<SoundRegistry>()
+            .find_by_id("saya_kick_deeper.ogg")
+            .unwrap()
+            .source
+            .clone()
+            .unwrap();
+        let hit_handle = app
+            .world()
+            .resource::<SoundRegistry>()
+            .find_by_id("osu-hit.wav")
+            .unwrap()
+            .source
+            .clone()
+            .unwrap();
+        let kill_handle = app
+            .world()
+            .resource::<SoundRegistry>()
+            .find_by_id("Bell2.ogg")
+            .unwrap()
+            .source
+            .clone()
+            .unwrap();
+
+        // Set up a 2-shot scenario (50 HP target, 25 dmg/shot) so shot 1 = non-lethal hit, shot 2 = kill.
+        let mut scenario = LoadedScenario::default_fallback();
+        scenario.bot_count = 1;
+        scenario.target.max_health = 50.0;
+        scenario.target.floating = true;
+        scenario.target.hitbox = HitboxShape::Sphere { radius: 0.6 };
+        scenario.weapon.category = WeaponCategory::SemiAuto;
+        scenario.weapon.damage_per_shot = 25.0;
+        scenario.weapon.time_between_shots = 0.0;
+        *app.world_mut().resource_mut::<LoadedScenario>() = scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        // Move the single target off the crosshair ray first to test a missed shot (Shoot only).
+        let (cam_pos, cam_fwd) = {
+            let mut q = app.world_mut().query_filtered::<&Transform, With<Camera3d>>();
+            let t = q.single(app.world()).expect("camera");
+            (t.translation, *t.forward())
+        };
+        {
+            let off_ray = cam_pos + cam_fwd * 10.0 + Vec3::X * 8.0;
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(&mut Transform, &mut InterpolatedTranslation), With<Target>>();
+            for (mut t, mut interp) in q.iter_mut(app.world_mut()) {
+                t.translation = off_ray;
+                *interp = InterpolatedTranslation::new(off_ray);
+            }
+        }
+
+        // Helper to clear previously spawned playback entities between shots in headless mode.
+        let clear_playbacks = |app: &mut App| {
+            let entities: Vec<Entity> = app
+                .world_mut()
+                .query_filtered::<Entity, With<CombatSoundPlayback>>()
+                .iter(app.world())
+                .collect();
+            for e in entities {
+                app.world_mut().entity_mut(e).despawn();
+            }
+        };
+        clear_playbacks(&mut app);
+
+        // 1. Fire and miss -> only Shoot sound plays.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.clear_just_pressed(MouseButton::Left);
+            mb.release(MouseButton::Left);
+        }
+        {
+            let spawned: Vec<(SoundSlot, Handle<AudioSource>, Volume)> = app
+                .world_mut()
+                .query::<(&CombatSoundPlayback, &AudioPlayer<AudioSource>, &PlaybackSettings)>()
+                .iter(app.world())
+                .map(|(p, a, s)| (p.slot, a.0.clone(), s.volume))
+                .collect();
+            assert_eq!(spawned.len(), 1, "miss should trigger only Shoot sound");
+            assert_eq!(spawned[0].0, SoundSlot::Shoot);
+            assert_eq!(spawned[0].1, shoot_handle);
+            assert_eq!(spawned[0].2, Volume::Linear(0.4));
+        }
+
+        // 2. Place target on crosshair and fire non-lethal shot (50 -> 25 HP) -> Shoot + Hit play.
+        clear_playbacks(&mut app);
+        {
+            let on_ray = cam_pos + cam_fwd * 10.0;
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(&mut Transform, &mut InterpolatedTranslation), With<Target>>();
+            for (mut t, mut interp) in q.iter_mut(app.world_mut()) {
+                t.translation = on_ray;
+                *interp = InterpolatedTranslation::new(on_ray);
+            }
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.clear_just_pressed(MouseButton::Left);
+            mb.release(MouseButton::Left);
+        }
+        {
+            let spawned: Vec<(SoundSlot, Handle<AudioSource>, Volume)> = app
+                .world_mut()
+                .query::<(&CombatSoundPlayback, &AudioPlayer<AudioSource>, &PlaybackSettings)>()
+                .iter(app.world())
+                .map(|(p, a, s)| (p.slot, a.0.clone(), s.volume))
+                .collect();
+            assert_eq!(spawned.len(), 2, "non-lethal hit should trigger Shoot + Hit");
+            assert!(spawned.iter().any(|(s, h, v)| *s == SoundSlot::Shoot
+                && *h == shoot_handle
+                && *v == Volume::Linear(0.4)));
+            assert!(spawned.iter().any(|(s, h, v)| *s == SoundSlot::Hit
+                && *h == hit_handle
+                && *v == Volume::Linear(0.75)));
+        }
+
+        // 3. Fire lethal shot (25 -> 0 HP) with Shoot muted -> Hit + Kill play, Shoot suppressed.
+        clear_playbacks(&mut app);
+        app.world_mut().resource_mut::<SoundConfig>().shoot_sound_id = NONE_SOUND_ID.to_string();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        {
+            let spawned: Vec<(SoundSlot, Handle<AudioSource>, Volume)> = app
+                .world_mut()
+                .query::<(&CombatSoundPlayback, &AudioPlayer<AudioSource>, &PlaybackSettings)>()
+                .iter(app.world())
+                .map(|(p, a, s)| (p.slot, a.0.clone(), s.volume))
+                .collect();
+            assert_eq!(
+                spawned.len(),
+                2,
+                "lethal hit with muted Shoot should trigger Hit + Kill"
+            );
+            assert!(spawned.iter().any(|(s, h, v)| *s == SoundSlot::Hit
+                && *h == hit_handle
+                && *v == Volume::Linear(0.75)));
+            assert!(spawned.iter().any(|(s, h, v)| *s == SoundSlot::Kill
+                && *h == kill_handle
+                && *v == Volume::Linear(0.9)));
         }
     }
 }

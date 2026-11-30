@@ -14,6 +14,9 @@ use crate::score_db::ScoreDb;
 use crate::steam_workshop::{
     ScenarioDownloadReady, ScenarioDownloadState, SteamWorkshopState, pump_steam_workshop_callbacks,
 };
+use crate::settings_ui::{
+    SettingsOverlayRoot, SettingsUiState, set_settings_overlay_open, toggle_settings_ui,
+};
 use crate::themes::{ThemeChanged, ThemeRegistry};
 
 // EVXL dark-mode palette
@@ -58,7 +61,7 @@ const SCENARIO_COL_WIDTH_PX: f32 = 330.0;
 const SCORE_COL_WIDTH_PX: f32 = 82.0;
 const PERCENT_COL_WIDTH_PX: f32 = 56.0;
 
-const DEFAULT_FOOTER_HINT: &str = "[Tab / B] Close Benchmarks  |  [F2] Cycle Theme  |  Scroll: Mouse Wheel";
+const DEFAULT_FOOTER_HINT: &str = "[Tab / B] Close Benchmarks  |  [F1] Settings  |  [F2] Cycle Theme  |  Scroll: Mouse Wheel";
 
 /// Plugin implementing the `Tab` / `B`-toggled EVXL-style dark-mode benchmark
 /// progress sheet and sole scenario launcher overlay.
@@ -72,7 +75,7 @@ impl Plugin for BenchmarkUiPlugin {
             .add_systems(
                 Update,
                 (
-                    toggle_benchmark_ui,
+                    toggle_benchmark_ui.before(toggle_settings_ui),
                     handle_completed_workshop_downloads,
                     mark_dirty_on_external_changes,
                     rebuild_benchmark_sheet_if_dirty,
@@ -100,7 +103,10 @@ impl Plugin for BenchmarkUiPlugin {
             .add_observer(on_offline_button_leave)
             .add_observer(on_theme_cycle_click)
             .add_observer(on_theme_cycle_enter)
-            .add_observer(on_theme_cycle_leave);
+            .add_observer(on_theme_cycle_leave)
+            .add_observer(on_open_settings_button_click)
+            .add_observer(on_open_settings_button_enter)
+            .add_observer(on_open_settings_button_leave);
     }
 }
 
@@ -154,6 +160,9 @@ pub(crate) struct ThemeSelectorText;
 struct ThemeCycleButton {
     delta: i8,
 }
+
+#[derive(Component, Clone, Copy)]
+struct OpenSettingsButton;
 
 #[derive(Component, Clone, Copy)]
 struct PackTabButton {
@@ -430,7 +439,7 @@ fn setup_benchmark_ui(
         .add_children(&[dynamic_host, footer]);
 }
 
-fn set_benchmark_overlay_open(
+pub(crate) fn set_benchmark_overlay_open(
     open: bool,
     ui_state: &mut BenchmarkUiState,
     overlay_node: &mut Node,
@@ -457,10 +466,15 @@ fn set_benchmark_overlay_open(
 
 fn toggle_benchmark_ui(
     keys: Res<ButtonInput<KeyCode>>,
+    settings_ui: Option<Res<SettingsUiState>>,
     mut ui_state: ResMut<BenchmarkUiState>,
     mut cursor_options: Single<&mut CursorOptions, With<PrimaryWindow>>,
     mut benchmark_overlay: Single<(&mut Node, &mut Visibility), With<BenchmarkOverlayRoot>>,
 ) {
+    if settings_ui.as_deref().is_some_and(|s| s.open) {
+        return;
+    }
+
     if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyB) {
         let next_open = !ui_state.open;
         let (node, vis) = &mut *benchmark_overlay;
@@ -870,7 +884,32 @@ fn spawn_toolbar(
         ))
         .id();
 
-    let mut right_children = Vec::with_capacity(2);
+    let settings_btn = commands
+        .spawn((
+            Name::new("Open Settings Button"),
+            OpenSettingsButton,
+            Node {
+                flex_shrink: 0.0,
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(TAB_INACTIVE_BG),
+            BorderColor::all(color_with_alpha(ACCENT_PURPLE, 0.55)),
+            children![(
+                Pickable::IGNORE,
+                Text::new("Settings [F1]"),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(TEXT_PRIMARY),
+            )],
+        ))
+        .id();
+
+    let mut right_children = Vec::with_capacity(3);
     if let Some(themes) = theme_registry {
         let active_name = themes.active_theme().theme_name.clone();
         let theme_count = themes.themes().len();
@@ -975,6 +1014,7 @@ fn spawn_toolbar(
             .id();
         right_children.push(theme_selector);
     }
+    right_children.push(settings_btn);
     right_children.push(steam_pill);
     commands
         .entity(right_controls)
@@ -2495,6 +2535,82 @@ fn on_theme_cycle_enter(
 fn on_theme_cycle_leave(
     event: On<PointerLeave>,
     mut buttons: Query<&mut BackgroundColor, With<ThemeCycleButton>>,
+    mut tooltip: Single<(&mut Text, &mut TextColor), With<BenchmarkFooterTooltipText>>,
+) {
+    if let Ok(mut bg) = buttons.get_mut(event.entity) {
+        *bg = BackgroundColor(TAB_INACTIVE_BG);
+        tooltip.0.0 = DEFAULT_FOOTER_HINT.to_string();
+        tooltip.1.0 = TEXT_SECONDARY;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_open_settings_button_click(
+    event: On<PointerClick>,
+    mut benchmark_ui: ResMut<BenchmarkUiState>,
+    mut settings_ui: Option<ResMut<SettingsUiState>>,
+    mut cursor_options: Single<&mut CursorOptions, With<PrimaryWindow>>,
+    mut benchmark_overlay: Single<
+        (&mut Node, &mut Visibility),
+        (With<BenchmarkOverlayRoot>, Without<SettingsOverlayRoot>),
+    >,
+    mut settings_overlay: Option<
+        Single<
+            (&mut Node, &mut Visibility),
+            (With<SettingsOverlayRoot>, Without<BenchmarkOverlayRoot>),
+        >,
+    >,
+    buttons: Query<&OpenSettingsButton>,
+) {
+    if !benchmark_ui.open || event.button != PointerButton::Primary {
+        return;
+    }
+    if buttons.get(event.entity).is_err() {
+        return;
+    }
+
+    let (b_node, b_vis) = &mut *benchmark_overlay;
+    set_benchmark_overlay_open(
+        false,
+        &mut benchmark_ui,
+        b_node,
+        b_vis,
+        &mut cursor_options,
+        false,
+    );
+
+    if let Some(ref mut s_state) = settings_ui
+        && let Some(ref mut s_ov) = settings_overlay
+    {
+        s_state.opened_from_benchmarks = true;
+        let (s_node, s_vis) = &mut **s_ov;
+        set_settings_overlay_open(
+            true,
+            s_state,
+            s_node,
+            s_vis,
+            &mut cursor_options,
+            false,
+        );
+    }
+}
+
+fn on_open_settings_button_enter(
+    event: On<PointerEnter>,
+    mut buttons: Query<&mut BackgroundColor, With<OpenSettingsButton>>,
+    mut tooltip: Single<(&mut Text, &mut TextColor), With<BenchmarkFooterTooltipText>>,
+) {
+    if let Ok(mut bg) = buttons.get_mut(event.entity) {
+        *bg = BackgroundColor(TAB_HOVER_BG);
+        tooltip.0.0 =
+            "Open Settings menu (crosshairs, sensitivity, FOV, theme, and FPS counter).".to_string();
+        tooltip.1.0 = ACCENT_BADGE_PURPLE;
+    }
+}
+
+fn on_open_settings_button_leave(
+    event: On<PointerLeave>,
+    mut buttons: Query<&mut BackgroundColor, With<OpenSettingsButton>>,
     mut tooltip: Single<(&mut Text, &mut TextColor), With<BenchmarkFooterTooltipText>>,
 ) {
     if let Ok(mut bg) = buttons.get_mut(event.entity) {

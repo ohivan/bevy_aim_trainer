@@ -30,12 +30,15 @@ impl Plugin for FpsCounterPlugin {
 
         app.init_resource::<FpsCounterState>()
             .add_systems(Startup, setup_fps_counter_ui)
+            .add_systems(PostStartup, sync_fps_counter_visibility)
             .add_systems(
                 Update,
                 (
                     toggle_fps_counter_visibility,
+                    sync_fps_counter_visibility,
                     update_fps_counter.after(FrameTimeDiagnosticsPlugin::diagnostic_system),
-                ),
+                )
+                    .chain(),
             );
     }
 }
@@ -123,21 +126,34 @@ fn setup_fps_counter_ui(mut commands: Commands) {
 fn toggle_fps_counter_visibility(
     keys: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<FpsCounterState>,
-    root: Single<(&mut Node, &mut Visibility), With<FpsCounterRoot>>,
 ) {
     if !keys.just_pressed(KeyCode::F3) {
         return;
     }
 
     state.visible = !state.visible;
-    let (mut node, mut vis) = root.into_inner();
     if state.visible {
-        node.display = Display::Flex;
-        *vis = Visibility::Visible;
         // Refresh promptly when toggled back on.
         state
             .refresh_timer
             .set_elapsed(Duration::from_secs_f32(FPS_REFRESH_INTERVAL_SECS));
+    }
+}
+
+fn sync_fps_counter_visibility(
+    state: Res<FpsCounterState>,
+    mut last_visible: Local<Option<bool>>,
+    root: Single<(&mut Node, &mut Visibility), With<FpsCounterRoot>>,
+) {
+    if *last_visible == Some(state.visible) {
+        return;
+    }
+    *last_visible = Some(state.visible);
+
+    let (mut node, mut vis) = root.into_inner();
+    if state.visible {
+        node.display = Display::Flex;
+        *vis = Visibility::Visible;
     } else {
         node.display = Display::None;
         *vis = Visibility::Hidden;

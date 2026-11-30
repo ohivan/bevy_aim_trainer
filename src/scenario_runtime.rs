@@ -9,8 +9,11 @@ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::benchmark_ui::BenchmarkUiState;
 use crate::bot_movement::{BotDodgeRng, CM_TO_METERS, InterpolatedTranslation, init_dodge_state};
+use crate::crosshair::{CrosshairConfig, CrosshairImage};
 use crate::map_loader::{ActiveMapBounds, MapCollider};
 use crate::player_camera::{rotate_camera, toggle_cursor_lock};
+use crate::settings_ui::SettingsUiState;
+use crate::sound::{PlaySoundEvent, SoundSlot};
 use crate::sce_parser::{
     DEFAULT_SCENARIOS_DIR, HitboxShape, LoadedScenario, SceParseError, TargetBotConfig,
     WeaponCategory, WeaponConfig, load_scenario_from_file,
@@ -173,6 +176,7 @@ impl Plugin for ScenarioRuntimePlugin {
 
         app.add_message::<ScenarioChanged>()
             .add_message::<RunCompleted>()
+            .add_message::<PlaySoundEvent>()
             .init_resource::<RunStats>()
             .init_resource::<WeaponState>()
             .init_resource::<CrosshairHitFlash>()
@@ -1098,17 +1102,32 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
             align_items: AlignItems::Center,
             ..default()
         },
-        children![(
-            Name::new("Crosshair Dot"),
-            CrosshairDot,
-            Pickable::IGNORE,
-            Node {
-                width: Val::Px(4.0),
-                height: Val::Px(4.0),
-                ..default()
-            },
-            BackgroundColor(CROSSHAIR_BASE_COLOR),
-        )],
+        children![
+            (
+                Name::new("Crosshair Dot"),
+                CrosshairDot,
+                Pickable::IGNORE,
+                Node {
+                    width: Val::Px(4.0),
+                    height: Val::Px(4.0),
+                    ..default()
+                },
+                BackgroundColor(CROSSHAIR_BASE_COLOR),
+            ),
+            (
+                Name::new("Crosshair Image"),
+                CrosshairImage,
+                Pickable::IGNORE,
+                Visibility::Hidden,
+                Node {
+                    display: Display::None,
+                    width: Val::Px(32.0),
+                    height: Val::Px(32.0),
+                    ..default()
+                },
+                ImageNode::default(),
+            ),
+        ],
     ));
 
     // Top-center HUD bar displaying Active Scenario, Score, Accuracy, and Time remaining
@@ -1184,6 +1203,15 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
                     },
                     TextColor(Color::srgb(0.66, 0.72, 0.82)),
                 ),
+                (
+                    Name::new("HUD Settings Hint"),
+                    Text::new("[F1] Settings"),
+                    TextFont {
+                        font_size: FontSize::Px(15.0),
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.66, 0.72, 0.82)),
+                ),
             ],
         )],
     ));
@@ -1227,11 +1255,53 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
 #[derive(SystemParam)]
 pub(crate) struct OverlayStates<'w> {
     benchmark_ui: Option<Res<'w, BenchmarkUiState>>,
+    settings_ui: Option<Res<'w, SettingsUiState>>,
 }
 
 impl OverlayStates<'_> {
     fn any_open(&self) -> bool {
         self.benchmark_ui.as_ref().is_some_and(|b| b.open)
+            || self.settings_ui.as_ref().is_some_and(|s| s.open)
+    }
+}
+
+#[derive(SystemParam)]
+pub(crate) struct CrosshairFeedback<'w, 's> {
+    config: Option<Res<'w, CrosshairConfig>>,
+    flash: ResMut<'w, CrosshairHitFlash>,
+    dot: Single<'w, 's, &'static mut BackgroundColor, With<CrosshairDot>>,
+    image: Option<Single<'w, 's, &'static mut ImageNode, With<CrosshairImage>>>,
+}
+
+impl CrosshairFeedback<'_, '_> {
+    fn base_color(&self) -> Color {
+        self.config
+            .as_deref()
+            .map(CrosshairConfig::tint_color)
+            .unwrap_or(CROSSHAIR_BASE_COLOR)
+    }
+
+    fn trigger_flash(&mut self) {
+        if self
+            .config
+            .as_deref()
+            .is_none_or(|cfg| cfg.hit_flash_enabled)
+        {
+            self.flash.remaining = HIT_FLASH_DURATION_SECS;
+            **self.dot = BackgroundColor(CROSSHAIR_HIT_FLASH_COLOR);
+            if let Some(ref mut img) = self.image {
+                img.color = CROSSHAIR_HIT_FLASH_COLOR;
+            }
+        }
+    }
+
+    fn reset_color(&mut self) {
+        self.flash.remaining = 0.0;
+        let base = self.base_color();
+        **self.dot = BackgroundColor(base);
+        if let Some(ref mut img) = self.image {
+            img.color = base;
+        }
     }
 }
 
@@ -1343,8 +1413,7 @@ fn tick_target_health(
 fn tick_hit_feedback(
     time: Res<Time>,
     target_assets: Res<TargetAssets>,
-    mut crosshair_flash: ResMut<CrosshairHitFlash>,
-    mut crosshair_dot: Single<&mut BackgroundColor, With<CrosshairDot>>,
+    mut crosshair: CrosshairFeedback,
     mut targets: Query<(&mut Target, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
     let dt = time.delta_secs();
@@ -1352,10 +1421,10 @@ fn tick_hit_feedback(
         return;
     }
 
-    if crosshair_flash.remaining > 0.0 {
-        crosshair_flash.remaining = (crosshair_flash.remaining - dt).max(0.0);
-        if crosshair_flash.remaining <= 0.0 {
-            **crosshair_dot = BackgroundColor(CROSSHAIR_BASE_COLOR);
+    if crosshair.flash.remaining > 0.0 {
+        crosshair.flash.remaining = (crosshair.flash.remaining - dt).max(0.0);
+        if crosshair.flash.remaining <= 0.0 {
+            crosshair.reset_color();
         }
     }
 
@@ -1388,8 +1457,7 @@ pub(crate) fn handle_shooting(
     map_bounds: Res<ActiveMapBounds>,
     mut run_stats: ResMut<RunStats>,
     mut weapon_state: ResMut<WeaponState>,
-    mut crosshair_flash: ResMut<CrosshairHitFlash>,
-    mut crosshair_dot: Single<&mut BackgroundColor, With<CrosshairDot>>,
+    mut crosshair: CrosshairFeedback,
     mut rng: ResMut<TargetRng>,
     mut dodge_rng: ResMut<BotDodgeRng>,
     target_assets: Res<TargetAssets>,
@@ -1402,6 +1470,7 @@ pub(crate) fn handle_shooting(
         ),
         Without<Camera3d>,
     >,
+    mut sound_events: MessageWriter<PlaySoundEvent>,
 ) {
     if cursor_options.grab_mode != CursorGrabMode::Locked
         || overlays.any_open()
@@ -1477,6 +1546,9 @@ pub(crate) fn handle_shooting(
     let mut despawned_this_frame: Vec<Entity> = Vec::new();
     let mut spawned_positions_this_frame: Vec<Vec3> = Vec::new();
     let uses_magazine = weapon.magazine_max > 0 && weapon.ammo_per_shot > 0;
+    let mut fired_any = false;
+    let mut hit_any = false;
+    let mut killed_any = false;
 
     for _ in 0..shots_to_fire {
         if weapon_state.is_reloading() {
@@ -1495,6 +1567,7 @@ pub(crate) fn handle_shooting(
         }
 
         run_stats.shots_fired += 1;
+        fired_any = true;
 
         let hit = find_closest_hitbox_hit(
             ray,
@@ -1509,10 +1582,10 @@ pub(crate) fn handle_shooting(
         let mut killed = false;
         if let Some((hit_entity, _distance)) = hit {
             run_stats.shots_hit += 1;
+            hit_any = true;
 
-            // Flash the crosshair dot immediately on any hit.
-            crosshair_flash.remaining = HIT_FLASH_DURATION_SECS;
-            **crosshair_dot = BackgroundColor(CROSSHAIR_HIT_FLASH_COLOR);
+            // Flash the crosshair immediately on any hit (when enabled).
+            crosshair.trigger_flash();
 
             let mut actual_damage = 0.0_f32;
             if let Ok((_, _, mut target, mut material)) = targets.get_mut(hit_entity) {
@@ -1538,6 +1611,7 @@ pub(crate) fn handle_shooting(
             run_stats.score += scenario.scoring.score_per_hit;
 
             if killed {
+                killed_any = true;
                 run_stats.score += scenario.scoring.score_per_kill;
                 despawned_this_frame.push(hit_entity);
 
@@ -1580,36 +1654,44 @@ pub(crate) fn handle_shooting(
             }
         }
     }
+
+    if fired_any {
+        sound_events.write(PlaySoundEvent::slot(SoundSlot::Shoot));
+    }
+    if hit_any {
+        sound_events.write(PlaySoundEvent::slot(SoundSlot::Hit));
+    }
+    if killed_any {
+        sound_events.write(PlaySoundEvent::slot(SoundSlot::Kill));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_reset(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    benchmark_ui: Option<Res<BenchmarkUiState>>,
+    overlays: OverlayStates,
     mut scenario_changed: MessageReader<ScenarioChanged>,
     scenario: Res<LoadedScenario>,
     map_bounds: Res<ActiveMapBounds>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut run_stats: ResMut<RunStats>,
     mut weapon_state: ResMut<WeaponState>,
-    mut crosshair_flash: ResMut<CrosshairHitFlash>,
-    mut crosshair_dot: Single<&mut BackgroundColor, With<CrosshairDot>>,
+    mut crosshair: CrosshairFeedback,
     mut rng: ResMut<TargetRng>,
     mut dodge_rng: ResMut<BotDodgeRng>,
     mut target_assets: ResMut<TargetAssets>,
     targets: Query<Entity, With<Target>>,
 ) {
     let switched = scenario_changed.read().count() > 0;
-    let manual_reset = keys.just_pressed(KeyCode::KeyR) && !benchmark_ui.is_some_and(|b| b.open);
+    let manual_reset = keys.just_pressed(KeyCode::KeyR) && !overlays.any_open();
     if !manual_reset && !switched {
         return;
     }
 
     run_stats.reset_for_scenario(&scenario);
     weapon_state.reset_for_weapon(&scenario.weapon);
-    crosshair_flash.remaining = 0.0;
-    **crosshair_dot = BackgroundColor(CROSSHAIR_BASE_COLOR);
+    crosshair.reset_color();
 
     if switched || target_assets.shape != scenario.target.hitbox {
         target_assets.shape = scenario.target.hitbox;

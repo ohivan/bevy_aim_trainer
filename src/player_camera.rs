@@ -6,13 +6,16 @@ use bevy::render::view::{DebandDither, Msaa, Tonemapping};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::benchmark_ui::BenchmarkUiState;
+use crate::settings_ui::SettingsUiState;
 
 const CM_PER_INCH: f32 = 2.54;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
 pub(crate) const CAMERA_EYE_HEIGHT: f32 = 1.7;
 
 /// Vertical FOV in degrees matching KovaaK's default 103° Overwatch horizontal FOV on 16:9.
-const DEFAULT_VERTICAL_FOV_DEGREES: f32 = 70.53;
+pub(crate) const DEFAULT_VERTICAL_FOV_DEGREES: f32 = 70.53;
+pub(crate) const MIN_VERTICAL_FOV_DEGREES: f32 = 40.0;
+pub(crate) const MAX_VERTICAL_FOV_DEGREES: f32 = 110.0;
 
 /// First-person player camera plugin: spawns the camera, manages cursor lock,
 /// and applies raw, frame-rate-independent mouse rotation.
@@ -21,8 +24,44 @@ pub struct PlayerCameraPlugin;
 impl Plugin for PlayerCameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MouseSensitivity>()
+            .init_resource::<CameraFov>()
             .add_systems(Startup, spawn_player_camera)
-            .add_systems(Update, (rotate_camera, toggle_cursor_lock).chain());
+            .add_systems(PostStartup, apply_camera_fov)
+            .add_systems(
+                Update,
+                (rotate_camera, apply_camera_fov, toggle_cursor_lock).chain(),
+            );
+    }
+}
+
+/// Configurable vertical field of view (in degrees) applied to the primary 3D camera.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct CameraFov {
+    pub vertical_degrees: f32,
+}
+
+impl Default for CameraFov {
+    fn default() -> Self {
+        Self {
+            vertical_degrees: DEFAULT_VERTICAL_FOV_DEGREES,
+        }
+    }
+}
+
+impl CameraFov {
+    pub fn clamped_vertical_degrees(&self) -> f32 {
+        if self.vertical_degrees.is_finite() {
+            self.vertical_degrees
+                .clamp(MIN_VERTICAL_FOV_DEGREES, MAX_VERTICAL_FOV_DEGREES)
+        } else {
+            DEFAULT_VERTICAL_FOV_DEGREES
+        }
+    }
+
+    pub fn to_horizontal_16_9_degrees(&self) -> f32 {
+        let half_v = self.clamped_vertical_degrees().to_radians() * 0.5;
+        let half_h = (half_v.tan() * (16.0 / 9.0)).atan();
+        (half_h * 2.0).to_degrees()
     }
 }
 
@@ -104,7 +143,7 @@ pub fn apply_camera_spawn(
     transform.rotation = look.rotation();
 }
 
-pub(crate) fn spawn_player_camera(mut commands: Commands) {
+pub(crate) fn spawn_player_camera(mut commands: Commands, camera_fov: Res<CameraFov>) {
     let initial_look = CameraLook::default();
     commands.spawn((
         Name::new("Player Camera"),
@@ -114,12 +153,28 @@ pub(crate) fn spawn_player_camera(mut commands: Commands) {
         Tonemapping::None,
         DebandDither::Disabled,
         Projection::from(PerspectiveProjection {
-            fov: DEFAULT_VERTICAL_FOV_DEGREES.to_radians(),
+            fov: camera_fov.clamped_vertical_degrees().to_radians(),
             ..default()
         }),
         Transform::from_xyz(0.0, CAMERA_EYE_HEIGHT, 0.0).with_rotation(initial_look.rotation()),
         initial_look,
     ));
+}
+
+pub(crate) fn apply_camera_fov(
+    camera_fov: Res<CameraFov>,
+    mut last_applied: Local<Option<f32>>,
+    mut projection: Single<&mut Projection, With<Camera3d>>,
+) {
+    let deg = camera_fov.clamped_vertical_degrees();
+    if *last_applied == Some(deg) {
+        return;
+    }
+    *last_applied = Some(deg);
+
+    if let Projection::Perspective(ref mut persp) = **projection {
+        persp.fov = deg.to_radians();
+    }
 }
 
 /// Unlocks the cursor on `Escape` and re-locks it on left click while unlocked.
@@ -132,9 +187,10 @@ pub fn toggle_cursor_lock(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     benchmark_ui: Option<Res<BenchmarkUiState>>,
+    settings_ui: Option<Res<SettingsUiState>>,
     mut cursor_options: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    if benchmark_ui.is_some_and(|b| b.open) {
+    if benchmark_ui.is_some_and(|b| b.open) || settings_ui.is_some_and(|s| s.open) {
         return;
     }
 

@@ -21,10 +21,43 @@ use crate::scenario_runtime::{
 pub const DEFAULT_THEMES_DIR: &str = "themes";
 pub const DEFAULT_THEME_NAME: &str = "clover-alternate";
 
+pub const DEFAULT_SCENE_BRIGHTNESS: f32 = 1.0;
+pub const MIN_SCENE_BRIGHTNESS: f32 = 0.30;
+pub const MAX_SCENE_BRIGHTNESS: f32 = 1.50;
+
 const SKY_DOME_RADIUS_SCALE: f32 = -500.0;
-const SUN_VISIBLE_AMBIENT_BRIGHTNESS: f32 = 450.0;
-const SUN_HIDDEN_AMBIENT_BRIGHTNESS: f32 = 850.0;
+const SUN_VISIBLE_ILLUMINANCE: f32 = 4_000.0;
+const SUN_VISIBLE_AMBIENT_BRIGHTNESS: f32 = 220.0;
+const SUN_HIDDEN_AMBIENT_BRIGHTNESS: f32 = 380.0;
+const SURFACE_FULL_BRIGHT_SCALE: f32 = 0.45;
+const SKY_BASE_BRIGHTNESS: f32 = 0.80;
 const MAX_HDR_GLOW_BOOST: f32 = 16.0;
+
+/// User-adjustable scene brightness multiplier applied uniformly across ambient light,
+/// directional sun illuminance, surface full-bright emissive, and sky intensity.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct SceneBrightness {
+    pub scale: f32,
+}
+
+impl Default for SceneBrightness {
+    fn default() -> Self {
+        Self {
+            scale: DEFAULT_SCENE_BRIGHTNESS,
+        }
+    }
+}
+
+impl SceneBrightness {
+    pub fn clamped_scale(&self) -> f32 {
+        if self.scale.is_finite() {
+            ((self.scale.clamp(MIN_SCENE_BRIGHTNESS, MAX_SCENE_BRIGHTNESS)) * 100.0).round()
+                / 100.0
+        } else {
+            DEFAULT_SCENE_BRIGHTNESS
+        }
+    }
+}
 
 /// Plugin managing KovaaK's / yanori.gg theme loading, PBR material mapping,
 /// procedural grid/checker/solid fallbacks, live surface updates, target color/glow
@@ -57,6 +90,9 @@ impl Plugin for ThemePlugin {
         }
         if !app.world().contains_resource::<ClearColor>() {
             app.init_resource::<ClearColor>();
+        }
+        if !app.world().contains_resource::<SceneBrightness>() {
+            app.init_resource::<SceneBrightness>();
         }
         if !app.world().contains_resource::<ThemeRegistry>() {
             let registry = ThemeRegistry::load_from_dir(&self.themes_dir);
@@ -1270,6 +1306,14 @@ impl ThemeTextureLibrary {
     }
 
     pub fn build_surface_material(&self, params: &SurfaceMaterialParams<'_>) -> StandardMaterial {
+        self.build_surface_material_with_brightness(params, DEFAULT_SCENE_BRIGHTNESS)
+    }
+
+    pub fn build_surface_material_with_brightness(
+        &self,
+        params: &SurfaceMaterialParams<'_>,
+        brightness_scale: f32,
+    ) -> StandardMaterial {
         let kind = resolve_material_kind(params.material_name);
         let tex = self.resolve_textures(kind);
 
@@ -1280,12 +1324,13 @@ impl ThemeTextureLibrary {
         } else {
             0.0
         };
+        let scaled_full_bright = full_bright * SURFACE_FULL_BRIGHT_SCALE * brightness_scale;
         let emissive = LinearRgba::rgb(
-            tint_linear.red * full_bright,
-            tint_linear.green * full_bright,
-            tint_linear.blue * full_bright,
+            tint_linear.red * scaled_full_bright,
+            tint_linear.green * scaled_full_bright,
+            tint_linear.blue * scaled_full_bright,
         );
-        let emissive_texture = (full_bright > 0.0).then(|| tex.color.clone());
+        let emissive_texture = (scaled_full_bright > 0.0).then(|| tex.color.clone());
 
         let scale = if params.texture_scale.is_finite() && params.texture_scale > 0.0 {
             params.texture_scale.clamp(0.05, 64.0)
@@ -1317,6 +1362,7 @@ pub struct ActiveThemeMaterials {
     pub ramp: Handle<StandardMaterial>,
     pub sky: Handle<StandardMaterial>,
     applied_revision: u64,
+    applied_brightness: Option<f32>,
     applied_target_shape: Option<HitboxShape>,
 }
 
@@ -1342,7 +1388,11 @@ fn setup_theme_assets_and_sky(
         theme.sky_color,
     ));
     let sky = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
+        base_color: Color::linear_rgb(
+            SKY_BASE_BRIGHTNESS,
+            SKY_BASE_BRIGHTNESS,
+            SKY_BASE_BRIGHTNESS,
+        ),
         base_color_texture: Some(sky_image),
         unlit: true,
         double_sided: true,
@@ -1380,6 +1430,7 @@ fn setup_theme_assets_and_sky(
         // Force `apply_active_theme` in PostStartup to sync ClearColor, lighting,
         // map surfaces, and TargetAssets on the initial frame.
         applied_revision: u64::MAX,
+        applied_brightness: None,
         applied_target_shape: None,
     });
 }
@@ -1524,6 +1575,7 @@ fn build_target_materials_for_theme(
 pub(crate) fn apply_active_theme(
     registry: Res<ThemeRegistry>,
     library: Res<ThemeTextureLibrary>,
+    scene_brightness: Option<Res<SceneBrightness>>,
     mut active_mats: ResMut<ActiveThemeMaterials>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1546,7 +1598,15 @@ pub(crate) fn apply_active_theme(
 ) {
     let explicit_msg = theme_changed.read().count() > 0;
     let current_shape = target_assets.as_ref().map(|a| a.shape);
-    let theme_dirty = explicit_msg || active_mats.applied_revision != registry.revision();
+    let brightness = scene_brightness
+        .as_deref()
+        .map(SceneBrightness::clamped_scale)
+        .unwrap_or(DEFAULT_SCENE_BRIGHTNESS);
+    let brightness_dirty = active_mats
+        .applied_brightness
+        .is_none_or(|prev| (prev - brightness).abs() > 1e-4);
+    let theme_dirty =
+        explicit_msg || active_mats.applied_revision != registry.revision() || brightness_dirty;
     let target_shape_dirty = current_shape != active_mats.applied_target_shape;
 
     if !theme_dirty && !target_shape_dirty {
@@ -1558,16 +1618,17 @@ pub(crate) fn apply_active_theme(
     if theme_dirty {
         // 1. Update arena surface materials in place.
         if let Some(mut mat) = materials.get_mut(&active_mats.wall) {
-            *mat = library.build_surface_material(&theme.wall_params());
+            *mat = library.build_surface_material_with_brightness(&theme.wall_params(), brightness);
         }
         if let Some(mut mat) = materials.get_mut(&active_mats.floor) {
-            *mat = library.build_surface_material(&theme.floor_params());
+            *mat = library.build_surface_material_with_brightness(&theme.floor_params(), brightness);
         }
         if let Some(mut mat) = materials.get_mut(&active_mats.ceiling) {
-            *mat = library.build_surface_material(&theme.ceiling_params());
+            *mat =
+                library.build_surface_material_with_brightness(&theme.ceiling_params(), brightness);
         }
         if let Some(mut mat) = materials.get_mut(&active_mats.ramp) {
-            *mat = library.build_surface_material(&theme.ramp_params());
+            *mat = library.build_surface_material_with_brightness(&theme.ramp_params(), brightness);
         }
 
         // Ensure every tagged arena mesh uses the active theme handles.
@@ -1590,7 +1651,17 @@ pub(crate) fn apply_active_theme(
 
         // 2. Update sky dome and ClearColor.
         if theme.solid_sky_color {
-            clear_color.0 = theme.sky_color.to_color();
+            let base = theme.sky_color.to_color();
+            clear_color.0 = if (brightness - 1.0).abs() < 1e-4 {
+                base
+            } else {
+                let lin = base.to_linear();
+                Color::LinearRgba(LinearRgba::rgb(
+                    (lin.red * brightness).clamp(0.0, 1.0),
+                    (lin.green * brightness).clamp(0.0, 1.0),
+                    (lin.blue * brightness).clamp(0.0, 1.0),
+                ))
+            };
             for mut vis in &mut sky_domes {
                 *vis = Visibility::Hidden;
             }
@@ -1600,12 +1671,19 @@ pub(crate) fn apply_active_theme(
                 theme.cloud_cover_id,
                 theme.sky_color,
             ));
+            let sky_scale = (SKY_BASE_BRIGHTNESS * brightness).clamp(0.0, 2.0);
             if let Some(mut sky_mat) = materials.get_mut(&active_mats.sky) {
+                sky_mat.base_color = Color::linear_rgb(sky_scale, sky_scale, sky_scale);
                 sky_mat.base_color_texture = Some(sky_img);
             }
             let (_, horizon, _) = sky_preset_palette(theme.sky_preset_id);
             let tinted = mul_rgb(horizon, theme.sky_color.to_rgb_f32());
-            clear_color.0 = Color::srgb(tinted[0], tinted[1], tinted[2]);
+            let horizon_lin = Color::srgb(tinted[0], tinted[1], tinted[2]).to_linear();
+            clear_color.0 = Color::LinearRgba(LinearRgba::rgb(
+                (horizon_lin.red * sky_scale).clamp(0.0, 1.0),
+                (horizon_lin.green * sky_scale).clamp(0.0, 1.0),
+                (horizon_lin.blue * sky_scale).clamp(0.0, 1.0),
+            ));
             for mut vis in &mut sky_domes {
                 *vis = Visibility::Visible;
             }
@@ -1615,7 +1693,7 @@ pub(crate) fn apply_active_theme(
         for (mut light, mut vis) in &mut sun_lights {
             if theme.sun_visible {
                 *vis = Visibility::Visible;
-                light.illuminance = light_consts::lux::AMBIENT_DAYLIGHT;
+                light.illuminance = SUN_VISIBLE_ILLUMINANCE * brightness;
                 light.shadow_maps_enabled = true;
             } else {
                 *vis = Visibility::Hidden;
@@ -1624,14 +1702,16 @@ pub(crate) fn apply_active_theme(
             }
         }
         if let Some(ref mut ambient) = ambient_light {
-            ambient.brightness = if theme.sun_visible {
+            let base_ambient = if theme.sun_visible {
                 SUN_VISIBLE_AMBIENT_BRIGHTNESS
             } else {
                 SUN_HIDDEN_AMBIENT_BRIGHTNESS
             };
+            ambient.brightness = base_ambient * brightness;
         }
 
         active_mats.applied_revision = registry.revision();
+        active_mats.applied_brightness = Some(brightness);
     }
 
     // 4. Update target base, look-at, and hit-flash materials in place.
@@ -2080,5 +2160,70 @@ mod tests {
 
         // Idempotent when called a second time.
         assert!(!generate_mipmaps_in_place(&mut img, true));
+    }
+
+    #[test]
+    fn scene_brightness_scales_ambient_sun_and_surface_emissive_live() {
+        let mut theme = KovaakTheme::default();
+        theme.theme_name = "bright-test".into();
+        theme.sun_visible = true;
+        theme.wall_full_bright = 0.8;
+        theme.wall_tint = ThemeVec3::new(1.0, 1.0, 1.0);
+
+        let mut app = App::new();
+        app.insert_resource(ThemeRegistry::from_themes(vec![theme]))
+            .add_plugins((MinimalPlugins, ThemePlugin::default()))
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(GlobalAmbientLight {
+                color: Color::WHITE,
+                brightness: SUN_VISIBLE_AMBIENT_BRIGHTNESS,
+                affects_lightmapped_meshes: false,
+            });
+        app.world_mut().spawn((
+            DirectionalLight::default(),
+            Transform::from_xyz(5.0, 10.0, 5.0),
+        ));
+        app.update();
+
+        let base_ambient = app.world().resource::<GlobalAmbientLight>().brightness;
+        let base_sun = app
+            .world_mut()
+            .query::<&DirectionalLight>()
+            .single(app.world())
+            .expect("DirectionalLight")
+            .illuminance;
+        let wall_handle = app.world().resource::<ActiveThemeMaterials>().wall.clone();
+        let base_emissive = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&wall_handle)
+            .expect("wall material")
+            .emissive
+            .red;
+
+        // Reduce SceneBrightness to 50% and verify ambient, sun, and surface emissive all halve.
+        app.world_mut().resource_mut::<SceneBrightness>().scale = 0.5;
+        app.update();
+
+        let dim_ambient = app.world().resource::<GlobalAmbientLight>().brightness;
+        let dim_sun = app
+            .world_mut()
+            .query::<&DirectionalLight>()
+            .single(app.world())
+            .expect("DirectionalLight")
+            .illuminance;
+        let dim_emissive = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&wall_handle)
+            .expect("wall material")
+            .emissive
+            .red;
+
+        assert!((dim_ambient - base_ambient * 0.5).abs() < 1e-3);
+        assert!((dim_sun - base_sun * 0.5).abs() < 1e-3);
+        assert!((dim_emissive - base_emissive * 0.5).abs() < 1e-4);
     }
 }
