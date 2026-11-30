@@ -4,6 +4,8 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
+use crate::scenario_selector::ScenarioSelectorState;
+
 const CM_PER_INCH: f32 = 2.54;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
 const CAMERA_EYE_HEIGHT: f32 = 1.7;
@@ -111,8 +113,13 @@ fn spawn_player_camera(mut commands: Commands) {
 pub fn toggle_cursor_lock(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
+    selector_state: Option<Res<ScenarioSelectorState>>,
     mut cursor_options: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
+    if selector_state.is_some_and(|s| s.open) {
+        return;
+    }
+
     if keys.just_pressed(KeyCode::Escape) {
         cursor_options.grab_mode = CursorGrabMode::None;
         cursor_options.visible = true;
