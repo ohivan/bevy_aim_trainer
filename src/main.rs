@@ -1,4 +1,6 @@
 mod bot_movement;
+mod fps_counter;
+mod map_loader;
 mod player_camera;
 mod sce_parser;
 mod scenario_runtime;
@@ -10,6 +12,8 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, MonitorSelection, PresentMode, WindowMode};
 
 use bot_movement::BotMovementPlugin;
+use fps_counter::FpsCounterPlugin;
+use map_loader::MapLoaderPlugin;
 use player_camera::PlayerCameraPlugin;
 use scenario_runtime::ScenarioRuntimePlugin;
 use scenario_selector::ScenarioSelectorPlugin;
@@ -17,7 +21,6 @@ use scenario_selector::ScenarioSelectorPlugin;
 pub(crate) const ARENA_WIDTH: f32 = 24.0;
 pub(crate) const ARENA_DEPTH: f32 = 24.0;
 pub(crate) const WALL_HEIGHT: f32 = 8.0;
-const WALL_THICKNESS: f32 = 0.5;
 
 fn main() {
     App::new()
@@ -40,111 +43,61 @@ fn main() {
             PlayerCameraPlugin,
             BotMovementPlugin,
             ScenarioSelectorPlugin,
+            MapLoaderPlugin,
             ScenarioRuntimePlugin,
+            FpsCounterPlugin,
         ))
         .add_systems(Startup, setup_scene)
         .run();
 }
 
-fn setup_scene(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let floor_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.28, 0.30, 0.33),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    let wall_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.55, 0.58, 0.62),
-        perceptual_roughness: 0.85,
-        ..default()
-    });
-    let front_wall_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.45, 0.52, 0.60),
-        perceptual_roughness: 0.85,
-        ..default()
+/// Spawns a single shadowless key directional light paired with global ambient fill so both
+/// open arenas and ceiling-enclosed KovaaK's maps stay crisp while minimizing PBR light cost.
+fn setup_scene(mut commands: Commands) {
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::WHITE,
+        brightness: 450.0,
+        affects_lightmapped_meshes: false,
     });
 
-    // Plane floor
     commands.spawn((
-        Name::new("Floor"),
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(ARENA_WIDTH, ARENA_DEPTH))),
-        MeshMaterial3d(floor_material),
-        Transform::IDENTITY,
-    ));
-
-    // Four enclosing walls (flush corners, no overlapping faces)
-    let half_w = ARENA_WIDTH * 0.5;
-    let half_d = ARENA_DEPTH * 0.5;
-    let half_h = WALL_HEIGHT * 0.5;
-    let half_t = WALL_THICKNESS * 0.5;
-
-    let ns_wall_mesh = meshes.add(Cuboid::new(
-        ARENA_WIDTH + WALL_THICKNESS * 2.0,
-        WALL_HEIGHT,
-        WALL_THICKNESS,
-    ));
-    let ew_wall_mesh = meshes.add(Cuboid::new(WALL_THICKNESS, WALL_HEIGHT, ARENA_DEPTH));
-
-    // North (front, -Z)
-    commands.spawn((
-        Name::new("Wall North"),
-        Mesh3d(ns_wall_mesh.clone()),
-        MeshMaterial3d(front_wall_material),
-        Transform::from_xyz(0.0, half_h, -(half_d + half_t)),
-    ));
-
-    // South (back, +Z)
-    commands.spawn((
-        Name::new("Wall South"),
-        Mesh3d(ns_wall_mesh),
-        MeshMaterial3d(wall_material.clone()),
-        Transform::from_xyz(0.0, half_h, half_d + half_t),
-    ));
-
-    // West (left, -X)
-    commands.spawn((
-        Name::new("Wall West"),
-        Mesh3d(ew_wall_mesh.clone()),
-        MeshMaterial3d(wall_material.clone()),
-        Transform::from_xyz(-(half_w + half_t), half_h, 0.0),
-    ));
-
-    // East (right, +X)
-    commands.spawn((
-        Name::new("Wall East"),
-        Mesh3d(ew_wall_mesh),
-        MeshMaterial3d(wall_material),
-        Transform::from_xyz(half_w + half_t, half_h, 0.0),
-    ));
-
-    // Directional light
-    commands.spawn((
-        Name::new("Directional Light"),
+        Name::new("Key Directional Light"),
         DirectionalLight {
             illuminance: light_consts::lux::AMBIENT_DAYLIGHT,
-            shadow_maps_enabled: true,
+            shadow_maps_enabled: false,
             ..default()
         },
-        Transform::from_xyz(6.0, 12.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 }
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_4;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use bevy::input::mouse::AccumulatedMouseMotion;
+    use bevy::mesh::VertexAttributeValues;
+    use bevy::render::view::{DebandDither, Msaa, Tonemapping};
     use bevy::time::TimeUpdateStrategy;
     use bevy::window::PrimaryWindow;
 
     use super::*;
     use crate::bot_movement::{InterpolatedTranslation, UeCharacterMovement};
-    use crate::sce_parser::{LoadedScenario, WeaponCategory};
-    use crate::scenario_runtime::{RunStats, Target};
-    use crate::scenario_selector::{ScenarioChanged, ScenarioSelectorState};
+    use crate::fps_counter::{FpsCounterRoot, FpsCounterState, FpsCounterText};
+    use crate::map_loader::{ActiveMapBounds, MapGeometryEntity};
+    use crate::player_camera::MouseSensitivity;
+    use crate::sce_parser::{
+        DEFAULT_SCENARIOS_DIR, HitboxShape, LoadedScenario, WeaponCategory, load_scenario_from_file,
+    };
+    use crate::scenario_runtime::{
+        AccuracyHudText, CROSSHAIR_BASE_COLOR, CROSSHAIR_HIT_FLASH_COLOR, CrosshairDot, RunStats,
+        ScenarioHudText, ScoreHudText, Target, TargetAssets, TimeHudText, WeaponState,
+    };
+    use crate::scenario_selector::{
+        ScenarioChanged, ScenarioDebugReadoutText, ScenarioSelectorState,
+    };
 
     fn build_headless_game_app() -> App {
         let mut app = App::new();
@@ -153,7 +106,9 @@ mod tests {
             PlayerCameraPlugin,
             BotMovementPlugin,
             ScenarioSelectorPlugin,
+            MapLoaderPlugin,
             ScenarioRuntimePlugin,
+            FpsCounterPlugin,
         ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
             1.0 / 60.0,
@@ -179,6 +134,23 @@ mod tests {
         app
     }
 
+    fn mesh_half_extents(mesh: &Mesh) -> Vec3 {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected Float32x3 vertex positions on target mesh");
+        };
+
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for &[x, y, z] in positions {
+            let p = Vec3::new(x, y, z);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        (max - min) * 0.5
+    }
+
     #[test]
     fn headless_app_schedule_has_no_query_conflicts() {
         let mut app = build_headless_game_app();
@@ -187,12 +159,48 @@ mod tests {
         app.update();
         app.world_mut().run_schedule(FixedUpdate);
 
+        // Verify map geometry spawned and camera was positioned at ActiveMapBounds.player_camera_pos.
+        let map_entity_count = app
+            .world_mut()
+            .query_filtered::<Entity, With<MapGeometryEntity>>()
+            .iter(app.world())
+            .count();
+        assert!(
+            map_entity_count > 0,
+            "expected MapLoaderPlugin to spawn map geometry entities on Startup"
+        );
+        let expected_cam_pos = app.world().resource::<ActiveMapBounds>().player_camera_pos;
+        let cam_tf = app
+            .world_mut()
+            .query_filtered::<&Transform, With<Camera3d>>()
+            .single(app.world())
+            .expect("expected spawned Camera3d");
+        assert!(
+            cam_tf.translation.distance(expected_cam_pos) < 1e-4,
+            "camera position {:?} != expected player spawn {:?}",
+            cam_tf.translation,
+            expected_cam_pos
+        );
+
         // Verify startup spawned all expected targets for the active LoadedScenario.
         let expected_bots = app.world().resource::<LoadedScenario>().bot_count;
-        let mut target_query = app
-            .world_mut()
-            .query::<(&Target, &UeCharacterMovement, &InterpolatedTranslation)>();
+        let mut target_query =
+            app.world_mut()
+                .query::<(&Target, &UeCharacterMovement, &InterpolatedTranslation)>();
         assert_eq!(target_query.iter(app.world()).count(), expected_bots);
+
+        // Verify Tab scenario overlay debug readout displays active scenario's parsed stats.
+        let readout = app
+            .world_mut()
+            .query_filtered::<&Text, With<ScenarioDebugReadoutText>>()
+            .single(app.world())
+            .expect("expected active scenario debug readout text");
+        assert!(readout.0.contains("Radius:"));
+        assert!(readout.0.contains("cm"));
+        assert!(readout.0.contains("Spawn Distance:"));
+        assert!(readout.0.contains("MaxHealth:"));
+        assert!(readout.0.contains("Damage:"));
+        assert!(readout.0.contains("FireMode:"));
 
         // Toggle scenario selector overlay open with Tab and verify cursor unlocks cleanly.
         app.world_mut()
@@ -224,6 +232,516 @@ mod tests {
             .expect("expected primary window cursor options");
         assert_eq!(cursor.grab_mode, CursorGrabMode::Locked);
         assert!(!cursor.visible);
+    }
+
+    #[test]
+    fn hud_does_not_mutate_unchanged_text_and_camera_uses_fast_render_settings() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // Verify camera opts out of 4x MSAA, LUT tonemapping, and dithering.
+        let (msaa, tonemapping, dither) = app
+            .world_mut()
+            .query_filtered::<(&Msaa, &Tonemapping, &DebandDither), With<Camera3d>>()
+            .single(app.world())
+            .expect("expected player camera render settings");
+        assert_eq!(*msaa, Msaa::Off);
+        assert_eq!(*tonemapping, Tonemapping::None);
+        assert_eq!(*dither, DebandDither::Disabled);
+
+        // Verify scene uses a single shadowless directional light plus GlobalAmbientLight.
+        let light_count = app
+            .world_mut()
+            .query::<&DirectionalLight>()
+            .iter(app.world())
+            .count();
+        assert_eq!(light_count, 1);
+        assert!(app.world().resource::<GlobalAmbientLight>().brightness > 0.0);
+
+        // Set time cleanly inside a 0.1s bucket (59.94s -> next frame 59.923s, both display 59.9s).
+        app.world_mut().resource_mut::<RunStats>().time_remaining = 59.94;
+        app.update();
+
+        let prev_ticks = {
+            let mut q = app.world_mut().query_filtered::<Ref<Text>, Or<(
+                With<ScenarioHudText>,
+                With<ScoreHudText>,
+                With<AccuracyHudText>,
+                With<TimeHudText>,
+            )>>();
+            q.iter(app.world())
+                .map(|r| r.last_changed())
+                .collect::<Vec<_>>()
+        };
+
+        // Advance one 60 Hz frame (~0.0167s); displayed HUD strings do not change, so no Text
+        // entity should be marked changed (avoiding per-frame text shaping and UI layout).
+        app.update();
+
+        let next_ticks = {
+            let mut q = app.world_mut().query_filtered::<Ref<Text>, Or<(
+                With<ScenarioHudText>,
+                With<ScoreHudText>,
+                With<AccuracyHudText>,
+                With<TimeHudText>,
+            )>>();
+            q.iter(app.world())
+                .map(|r| r.last_changed())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            prev_ticks, next_ticks,
+            "HUD Text components must not be mutated on frames where displayed strings are unchanged"
+        );
+    }
+
+    #[test]
+    fn fps_counter_updates_readout_and_toggles_with_f3() {
+        let mut app = build_headless_game_app();
+
+        // Advance a few frames at manual 60 Hz duration so FrameTimeDiagnosticsPlugin records samples.
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let fps_text = app
+            .world_mut()
+            .query_filtered::<&Text, With<FpsCounterText>>()
+            .single(app.world())
+            .expect("expected FPS counter text");
+        assert_eq!(fps_text.0, "FPS: 60 (16.7 ms)");
+
+        // Pressing F3 hides the FPS counter panel.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F3);
+        app.update();
+        assert!(!app.world().resource::<FpsCounterState>().visible);
+        let (node, vis) = app
+            .world_mut()
+            .query_filtered::<(&Node, &Visibility), With<FpsCounterRoot>>()
+            .single(app.world())
+            .expect("expected FPS counter root");
+        assert_eq!(node.display, Display::None);
+        assert_eq!(*vis, Visibility::Hidden);
+
+        // Pressing F3 again restores visibility.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F3);
+            keys.release(KeyCode::F3);
+            keys.press(KeyCode::F3);
+        }
+        app.update();
+        assert!(app.world().resource::<FpsCounterState>().visible);
+        let (node, vis) = app
+            .world_mut()
+            .query_filtered::<(&Node, &Visibility), With<FpsCounterRoot>>()
+            .single(app.world())
+            .expect("expected FPS counter root");
+        assert_eq!(node.display, Display::Flex);
+        assert_eq!(*vis, Visibility::Visible);
+    }
+
+    #[test]
+    fn embedded_pasu_map_places_camera_and_targets_at_real_scale_without_clip_meshes() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        let pasu_path = PathBuf::from(DEFAULT_SCENARIOS_DIR)
+            .join("1w3ts Pasu Perfected Micro Goated Larger.sce");
+        let pasu = load_scenario_from_file(&pasu_path)
+            .expect("expected Pasu scenario file in test_scenarios/");
+        let expected_visible_tris: usize = pasu
+            .embedded_map
+            .as_ref()
+            .expect("Pasu must have embedded map")
+            .brushes
+            .iter()
+            .filter(|b| b.kind.is_visible())
+            .map(|b| b.triangles.len())
+            .sum();
+        let clip_count = pasu.embedded_map.as_ref().unwrap().clip_brush_count();
+        assert!(
+            clip_count > 0,
+            "Pasu embedded map should contain invisible clip brushes"
+        );
+
+        *app.world_mut().resource_mut::<LoadedScenario>() = pasu;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let bounds = app.world().resource::<ActiveMapBounds>().clone();
+        assert!(bounds.has_embedded_map);
+        assert!(
+            bounds.spawn_distance_min_m > 100.0,
+            "Pasu bots should spawn >100m away at MapScale=4.0, got {:.1}m",
+            bounds.spawn_distance_min_m
+        );
+
+        // Camera matches embedded map PlayerSpawn + eye height.
+        let cam_tf = *app
+            .world_mut()
+            .query_filtered::<&Transform, With<Camera3d>>()
+            .single(app.world())
+            .expect("camera");
+        assert!(cam_tf.translation.distance(bounds.player_camera_pos) < 1e-4);
+
+        // Rendered map geometry triangle count matches visible solid brushes only (clip brushes excluded).
+        let rendered_tris: usize = {
+            let mut q = app
+                .world_mut()
+                .query_filtered::<&Mesh3d, With<MapGeometryEntity>>();
+            let handles: Vec<Handle<Mesh>> = q.iter(app.world()).map(|m| m.0.clone()).collect();
+            let meshes = app.world().resource::<Assets<Mesh>>();
+            handles
+                .iter()
+                .map(|h| {
+                    meshes
+                        .get(h)
+                        .and_then(|m| m.indices())
+                        .map(|idx| idx.len() / 3)
+                        .unwrap_or(0)
+                })
+                .sum()
+        };
+        assert_eq!(
+            rendered_tris, expected_visible_tris,
+            "only visible brushes should be rendered (clip brushes must never produce meshes)"
+        );
+
+        // All 3 targets have 1.50m (150cm) radius and spawn in the real map volume (>80m from camera).
+        let targets: Vec<(f32, Vec3)> = app
+            .world_mut()
+            .query::<(&Target, &Transform)>()
+            .iter(app.world())
+            .map(|(t, tf)| (t.radius(), tf.translation))
+            .collect();
+        assert_eq!(targets.len(), 3);
+        for (radius, pos) in targets {
+            assert!(
+                (radius - 1.50).abs() < 1e-4,
+                "expected 1.50m radius, got {radius}"
+            );
+            let dist = pos.distance(cam_tf.translation);
+            assert!(
+                dist > 80.0,
+                "Pasu target at {pos:?} is too close ({dist:.1}m) to player {:?}",
+                cam_tf.translation
+            );
+        }
+
+        // Tab debug readout shows exact Radius (150cm) and real Spawn Distance in meters.
+        let readout = app
+            .world_mut()
+            .query_filtered::<&Text, With<ScenarioDebugReadoutText>>()
+            .single(app.world())
+            .expect("debug readout");
+        assert!(
+            readout.0.contains("150cm"),
+            "expected 150cm in readout: {}",
+            readout.0
+        );
+        assert!(
+            readout.0.contains("Spawn Distance:"),
+            "expected Spawn Distance in readout: {}",
+            readout.0
+        );
+    }
+
+    #[test]
+    fn same_frame_flick_click_has_zero_frame_lag() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        let mut scenario = LoadedScenario::default_fallback();
+        scenario.bot_count = 1;
+        scenario.weapon.category = WeaponCategory::SemiAuto;
+        scenario.weapon.time_between_shots = 0.0;
+        scenario.target.floating = true;
+        scenario.target.hitbox = HitboxShape::Sphere { radius: 0.35 };
+        scenario.target.radius_m = 0.35;
+        scenario.target.height_m = 0.70;
+
+        *app.world_mut().resource_mut::<LoadedScenario>() = scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        // Place target 45° to the right of the camera's initial -Z look direction.
+        let off_axis_pos = Vec3::new(6.0, 1.7, -6.0);
+        {
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(&mut Transform, &mut InterpolatedTranslation), With<Target>>();
+            for (mut tf, mut interp) in q.iter_mut(app.world_mut()) {
+                tf.translation = off_axis_pos;
+                *interp = InterpolatedTranslation::new(off_axis_pos);
+            }
+        }
+
+        // Compute exact raw mouse counts required to flick 45° right in a single frame.
+        let rad_per_count = app
+            .world()
+            .resource::<MouseSensitivity>()
+            .radians_per_count();
+        let counts_right = FRAC_PI_4 / rad_per_count;
+
+        // Inject BOTH the 45° mouse flick AND the left-click on the exact same frame.
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseMotion>()
+            .delta = Vec2::new(counts_right, 0.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+
+        app.update();
+
+        let stats = *app.world().resource::<RunStats>();
+        assert_eq!(stats.shots_fired, 1);
+        assert_eq!(
+            stats.shots_hit, 1,
+            "flick-click must register on the same frame as rotate_camera with zero lag"
+        );
+    }
+
+    #[test]
+    fn visual_mesh_dimensions_match_raycast_hitbox_1_to_1() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // 1. Capsule scenario (with VisualScale already applied to HitboxShape)
+        let mut capsule_scenario = LoadedScenario::default_fallback();
+        capsule_scenario.bot_count = 1;
+        capsule_scenario.target.visual_scale = 1.5;
+        capsule_scenario.target.hitbox = HitboxShape::from_dimensions_meters(0.60, 3.00);
+        capsule_scenario.target.radius_m = capsule_scenario.target.hitbox.radius();
+        capsule_scenario.target.height_m = capsule_scenario.target.hitbox.total_height();
+
+        *app.world_mut().resource_mut::<LoadedScenario>() = capsule_scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        {
+            let (target, mesh_handle, tf) = app
+                .world_mut()
+                .query::<(&Target, &Mesh3d, &Transform)>()
+                .single(app.world())
+                .expect("single capsule target");
+            assert_eq!(tf.scale, Vec3::ONE);
+            let mesh = app
+                .world()
+                .resource::<Assets<Mesh>>()
+                .get(&mesh_handle.0)
+                .expect("capsule mesh asset");
+            let half = mesh_half_extents(mesh);
+            assert!(
+                (half.x - target.radius()).abs() < 0.02,
+                "capsule X half-extent {} != radius {}",
+                half.x,
+                target.radius()
+            );
+            assert!(
+                (half.z - target.radius()).abs() < 0.02,
+                "capsule Z half-extent {} != radius {}",
+                half.z,
+                target.radius()
+            );
+            assert!(
+                (half.y - target.half_height()).abs() < 0.02,
+                "capsule Y half-extent {} != half_height {}",
+                half.y,
+                target.half_height()
+            );
+        }
+
+        // 2. Sphere scenario
+        let mut sphere_scenario = LoadedScenario::default_fallback();
+        sphere_scenario.bot_count = 1;
+        sphere_scenario.target.hitbox = HitboxShape::Sphere { radius: 0.72 };
+        sphere_scenario.target.radius_m = 0.72;
+        sphere_scenario.target.height_m = 1.44;
+
+        *app.world_mut().resource_mut::<LoadedScenario>() = sphere_scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        {
+            let (target, mesh_handle, tf) = app
+                .world_mut()
+                .query::<(&Target, &Mesh3d, &Transform)>()
+                .single(app.world())
+                .expect("single sphere target");
+            assert_eq!(tf.scale, Vec3::ONE);
+            let mesh = app
+                .world()
+                .resource::<Assets<Mesh>>()
+                .get(&mesh_handle.0)
+                .expect("sphere mesh asset");
+            let half = mesh_half_extents(mesh);
+            assert!((half.x - target.radius()).abs() < 0.02);
+            assert!((half.y - target.radius()).abs() < 0.02);
+            assert!((half.z - target.radius()).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn semiauto_rapid_clicks_and_ammo_reloaded_on_kill_never_drop_shots() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // SemiAuto with unconfigured TimeBetweenShots (0.0) and ww4t-style 3-round mag + 3 refunded on kill.
+        let mut scenario = LoadedScenario::default_fallback();
+        scenario.bot_count = 1;
+        scenario.weapon.category = WeaponCategory::SemiAuto;
+        scenario.weapon.time_between_shots = 0.0;
+        scenario.weapon.damage_per_shot = 25.0;
+        scenario.weapon.magazine_max = 3;
+        scenario.weapon.ammo_per_shot = 1;
+        scenario.weapon.ammo_reloaded_on_kill = 3;
+        scenario.weapon.cancel_reload_on_kill = true;
+        scenario.weapon.reload_time = 0.7;
+        scenario.target.max_health = 1.0;
+        scenario.target.floating = true;
+
+        *app.world_mut().resource_mut::<LoadedScenario>() = scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        // Fire 5 consecutive single-frame clicks directly onto the target (each kills & refunds mag).
+        for i in 0..5u32 {
+            let pos = Vec3::new(0.0, 1.7, -8.0);
+            {
+                let mut q = app
+                    .world_mut()
+                    .query_filtered::<(&mut Transform, &mut InterpolatedTranslation), With<Target>>(
+                    );
+                for (mut tf, mut interp) in q.iter_mut(app.world_mut()) {
+                    tf.translation = pos;
+                    *interp = InterpolatedTranslation::new(pos);
+                }
+            }
+
+            {
+                let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+                mouse.release(MouseButton::Left);
+                mouse.clear_just_pressed(MouseButton::Left);
+                mouse.press(MouseButton::Left);
+            }
+            app.update();
+
+            let weapon_state = *app.world().resource::<WeaponState>();
+            assert!(
+                !weapon_state.is_reloading(),
+                "kill #{i} must refund ammo instead of entering reload lockout"
+            );
+            assert_eq!(weapon_state.ammo, 3);
+        }
+
+        let stats = *app.world().resource::<RunStats>();
+        assert_eq!(stats.shots_fired, 5);
+        assert_eq!(stats.shots_hit, 5);
+    }
+
+    #[test]
+    fn non_lethal_hit_flashes_target_material_and_crosshair_then_restores() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // 3-tap SemiAuto scenario
+        let mut scenario = LoadedScenario::default_fallback();
+        scenario.name = "Three Tap Test".into();
+        scenario.bot_count = 1;
+        scenario.weapon.category = WeaponCategory::SemiAuto;
+        scenario.weapon.time_between_shots = 0.0;
+        scenario.weapon.damage_per_shot = 25.0;
+        scenario.target.max_health = 75.0;
+        scenario.target.floating = true;
+
+        *app.world_mut().resource_mut::<LoadedScenario>() = scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        // Confirm debug readout updated to the newly active scenario.
+        let readout = app
+            .world_mut()
+            .query_filtered::<&Text, With<ScenarioDebugReadoutText>>()
+            .single(app.world())
+            .expect("debug readout text");
+        assert!(readout.0.contains("Three Tap Test"));
+        assert!(readout.0.contains("MaxHealth: 75"));
+        assert!(readout.0.contains("Damage: 25"));
+        assert!(readout.0.contains("FireMode: SemiAuto"));
+
+        // Place target on crosshair ray
+        {
+            let pos = Vec3::new(0.0, 1.7, -8.0);
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(&mut Transform, &mut InterpolatedTranslation), With<Target>>();
+            for (mut tf, mut interp) in q.iter_mut(app.world_mut()) {
+                tf.translation = pos;
+                *interp = InterpolatedTranslation::new(pos);
+            }
+        }
+
+        // Fire one non-lethal shot (75 -> 50 HP)
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear_just_pressed(MouseButton::Left);
+            mouse.release(MouseButton::Left);
+        }
+
+        // Immediately after hit: target material is hit_flash_material and crosshair is yellow/flash color.
+        {
+            let hit_flash_mat = app
+                .world()
+                .resource::<TargetAssets>()
+                .hit_flash_material
+                .clone();
+            let (target, mat) = app
+                .world_mut()
+                .query::<(&Target, &MeshMaterial3d<StandardMaterial>)>()
+                .single(app.world())
+                .expect("surviving hit target");
+            assert!((target.health - 50.0).abs() < 1e-4);
+            assert!(target.hit_flash_timer > 0.0);
+            assert_eq!(mat.0, hit_flash_mat);
+
+            let crosshair_bg = app
+                .world_mut()
+                .query_filtered::<&BackgroundColor, With<CrosshairDot>>()
+                .single(app.world())
+                .expect("crosshair dot");
+            assert_eq!(crosshair_bg.0, CROSSHAIR_HIT_FLASH_COLOR);
+        }
+
+        // Advance 5 frames (~0.083s > 0.06s): both target material and crosshair restore to base colors.
+        for _ in 0..5 {
+            app.update();
+        }
+        {
+            let base_mat = app.world().resource::<TargetAssets>().base_material.clone();
+            let (target, mat) = app
+                .world_mut()
+                .query::<(&Target, &MeshMaterial3d<StandardMaterial>)>()
+                .single(app.world())
+                .expect("restored target");
+            assert!((target.health - 50.0).abs() < 1e-4);
+            assert_eq!(target.hit_flash_timer, 0.0);
+            assert_eq!(mat.0, base_mat);
+
+            let crosshair_bg = app
+                .world_mut()
+                .query_filtered::<&BackgroundColor, With<CrosshairDot>>()
+                .single(app.world())
+                .expect("crosshair dot");
+            assert_eq!(crosshair_bg.0, CROSSHAIR_BASE_COLOR);
+        }
     }
 
     #[test]

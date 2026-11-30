@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
+use crate::map_loader::{ActiveMapBounds, MapCollider};
 use crate::scenario_runtime::{RunStats, Target, handle_shooting};
 use crate::{ARENA_DEPTH, ARENA_WIDTH, WALL_HEIGHT};
 
@@ -237,7 +238,7 @@ pub struct UeCharacterMovement {
     pub air_control: f32,
     /// Whether wall contact reflects velocity instead of sliding (KovaaK's `BounceOffWalls`).
     pub bounce_off_walls: bool,
-    /// Whether the bot is currently resting on the ground plane (`y == half_height`).
+    /// Whether the bot is currently resting on the ground plane (`y == floor_y + half_height`).
     pub is_grounded: bool,
     /// Queued jump request consumed on the next grounded integration step.
     pub jump_requested: bool,
@@ -368,11 +369,26 @@ impl UeCharacterMovement {
         vel
     }
 
-    /// Advances horizontal kinematics, jumping, gravity, and `position` (in meters) by `dt`.
+    /// Advances horizontal kinematics, jumping, gravity, and `position` (in meters) by `dt`
+    /// using the default graybox floor (`0.0`) and ceiling (`WALL_HEIGHT`).
+    #[allow(dead_code)]
+    pub fn step(&mut self, position: &mut Vec3, half_height: f32, dt: f32) {
+        self.step_with_bounds(position, half_height, 0.0, WALL_HEIGHT, dt);
+    }
+
+    /// Advances horizontal kinematics, jumping, gravity, and `position` (in meters) by `dt`
+    /// within the explicit vertical floor/ceiling range `[floor_y, ceiling_y]` (in meters).
     ///
     /// `half_height` is the vertical distance in meters from the target center to its bottom/top
     /// surface (`radius` for spheres, `radius + half_length` for capsules).
-    pub fn step(&mut self, position: &mut Vec3, half_height: f32, dt: f32) {
+    pub fn step_with_bounds(
+        &mut self,
+        position: &mut Vec3,
+        half_height: f32,
+        floor_y: f32,
+        ceiling_y: f32,
+        dt: f32,
+    ) {
         if dt <= 0.0 {
             return;
         }
@@ -380,7 +396,7 @@ impl UeCharacterMovement {
             return;
         }
 
-        let ground_y = half_height;
+        let ground_y = floor_y + half_height;
 
         // Ground check before horizontal calculation so friction/jumping reflect ground state.
         if self.gravity_scale > 0.0 {
@@ -416,20 +432,28 @@ impl UeCharacterMovement {
         // Integrate world-space position in meters (`cm/s * 0.01 m/cm * s`).
         *position += self.velocity * CM_TO_METERS * dt;
 
-        // Floor & ceiling bounds (only clamp to floor when gravity is enabled).
+        // Floor & ceiling bounds (only snap to floor when gravity is enabled).
         if self.gravity_scale > 0.0 && position.y <= ground_y {
             position.y = ground_y;
             if self.velocity.y < 0.0 {
-                self.velocity.y = 0.0;
+                self.velocity.y = if self.bounce_off_walls {
+                    -self.velocity.y
+                } else {
+                    0.0
+                };
             }
-            self.is_grounded = true;
+            self.is_grounded = !self.bounce_off_walls || self.velocity.y <= 1e-3;
         }
 
-        let max_y = (WALL_HEIGHT - half_height).max(ground_y);
+        let max_y = (ceiling_y - half_height).max(ground_y);
         if position.y > max_y {
             position.y = max_y;
             if self.velocity.y > 0.0 {
-                self.velocity.y = 0.0;
+                self.velocity.y = if self.bounce_off_walls {
+                    -self.velocity.y
+                } else {
+                    0.0
+                };
             }
         }
     }
@@ -726,6 +750,216 @@ pub fn clamp_to_arena_bounds(
     }
 }
 
+fn adjust_horizontal_velocity_against_normal(
+    velocity: &mut Vec3,
+    inward_normal: Vec2,
+    bounce_off_walls: bool,
+) {
+    let v_xz = Vec2::new(velocity.x, velocity.z);
+    let dot = v_xz.dot(inward_normal);
+    if dot < 0.0 {
+        let factor = if bounce_off_walls { 2.0 } else { 1.0 };
+        let adjusted = v_xz - inward_normal * (factor * dot);
+        velocity.x = adjusted.x;
+        velocity.z = adjusted.y;
+    }
+}
+
+/// Clamps `position` inside `map_bounds.bot_bounds` (respecting both solid walls and invisible
+/// `PlayerClip` / `FullClip` containment boxes), clamps vertical `Y` inside
+/// `[bot_floor_y + half_height, bot_ceiling_y - half_height]`, and resolves interior cylindrical
+/// or box movement colliders.
+///
+/// Returns the normalized inward horizontal normal if any horizontal wall or clip collider was contacted.
+pub fn clamp_to_map_bounds(
+    position: &mut Vec3,
+    velocity: &mut Vec3,
+    target_radius: f32,
+    target_half_height: f32,
+    map_bounds: &ActiveMapBounds,
+    bounce_off_walls: bool,
+) -> Option<Vec2> {
+    let bounds = map_bounds.bot_bounds;
+    let span_x = (bounds.max.x - bounds.min.x).max(0.0);
+    let span_z = (bounds.max.z - bounds.min.z).max(0.0);
+    let margin_x = (target_radius + WALL_CLAMP_EXTRA_MARGIN).min(span_x * 0.45);
+    let margin_z = (target_radius + WALL_CLAMP_EXTRA_MARGIN).min(span_z * 0.45);
+
+    let min_x = bounds.min.x + margin_x;
+    let max_x = bounds.max.x - margin_x;
+    let min_z = bounds.min.z + margin_z;
+    let max_z = bounds.max.z - margin_z;
+
+    let mut inward = Vec2::ZERO;
+
+    if position.x < min_x {
+        position.x = min_x;
+        inward.x += 1.0;
+        if velocity.x < 0.0 {
+            velocity.x = if bounce_off_walls { -velocity.x } else { 0.0 };
+        }
+    } else if position.x > max_x {
+        position.x = max_x;
+        inward.x -= 1.0;
+        if velocity.x > 0.0 {
+            velocity.x = if bounce_off_walls { -velocity.x } else { 0.0 };
+        }
+    }
+
+    if position.z < min_z {
+        position.z = min_z;
+        inward.y += 1.0;
+        if velocity.z < 0.0 {
+            velocity.z = if bounce_off_walls { -velocity.z } else { 0.0 };
+        }
+    } else if position.z > max_z {
+        position.z = max_z;
+        inward.y -= 1.0;
+        if velocity.z > 0.0 {
+            velocity.z = if bounce_off_walls { -velocity.z } else { 0.0 };
+        }
+    }
+
+    let min_y = map_bounds.bot_floor_y + target_half_height;
+    let max_y = (map_bounds.bot_ceiling_y - target_half_height).max(min_y);
+    if position.y < min_y {
+        position.y = min_y;
+        if velocity.y < 0.0 {
+            velocity.y = if bounce_off_walls { -velocity.y } else { 0.0 };
+        }
+    } else if position.y > max_y {
+        position.y = max_y;
+        if velocity.y > 0.0 {
+            velocity.y = if bounce_off_walls { -velocity.y } else { 0.0 };
+        }
+    }
+
+    let bot_y_min = position.y - target_half_height + 0.05;
+    let bot_y_max = position.y + target_half_height - 0.05;
+
+    for collider in &map_bounds.movement_colliders {
+        match *collider {
+            MapCollider::HollowCylinder {
+                center_xz,
+                inner_radius,
+                outer_radius,
+                y_min,
+                y_max,
+                kind,
+            } => {
+                if !kind.blocks_movement() || y_max < bot_y_min || y_min > bot_y_max {
+                    continue;
+                }
+                let bot_xz = Vec2::new(position.x, position.z);
+                let offset = bot_xz - center_xz;
+                let dist = offset.length();
+                if dist <= 1e-4 {
+                    continue;
+                }
+                let radial = offset / dist;
+                let mid_r = (inner_radius + outer_radius) * 0.5;
+                if dist < mid_r {
+                    let max_r = (inner_radius - target_radius).max(0.0);
+                    if dist > max_r {
+                        let clamped = center_xz + radial * max_r;
+                        position.x = clamped.x;
+                        position.z = clamped.y;
+                        let n = -radial;
+                        inward += n;
+                        adjust_horizontal_velocity_against_normal(velocity, n, bounce_off_walls);
+                    }
+                } else {
+                    let min_r = outer_radius + target_radius;
+                    if dist < min_r {
+                        let clamped = center_xz + radial * min_r;
+                        position.x = clamped.x;
+                        position.z = clamped.y;
+                        let n = radial;
+                        inward += n;
+                        adjust_horizontal_velocity_against_normal(velocity, n, bounce_off_walls);
+                    }
+                }
+            }
+            MapCollider::SolidCylinder {
+                center_xz,
+                radius,
+                y_min,
+                y_max,
+                kind,
+            } => {
+                if !kind.blocks_movement() || y_max < bot_y_min || y_min > bot_y_max {
+                    continue;
+                }
+                let bot_xz = Vec2::new(position.x, position.z);
+                let offset = bot_xz - center_xz;
+                let dist = offset.length();
+                let min_r = radius + target_radius;
+                if dist < min_r {
+                    let radial = if dist > 1e-4 { offset / dist } else { Vec2::X };
+                    let clamped = center_xz + radial * min_r;
+                    position.x = clamped.x;
+                    position.z = clamped.y;
+                    inward += radial;
+                    adjust_horizontal_velocity_against_normal(velocity, radial, bounce_off_walls);
+                }
+            }
+            MapCollider::Box { aabb, kind } => {
+                if !kind.blocks_movement() || aabb.max.y < bot_y_min || aabb.min.y > bot_y_max {
+                    continue;
+                }
+                // Only resolve interior obstacle boxes that intrude into `bot_bounds`
+                // (outer perimeter walls/clips are already enforced by `bot_bounds`).
+                let intrudes_interior = aabb.max.x > bounds.min.x + 0.05
+                    && aabb.min.x < bounds.max.x - 0.05
+                    && aabb.max.z > bounds.min.z + 0.05
+                    && aabb.min.z < bounds.max.z - 0.05;
+                if !intrudes_interior {
+                    continue;
+                }
+
+                let exp_min_x = aabb.min.x - target_radius;
+                let exp_max_x = aabb.max.x + target_radius;
+                let exp_min_z = aabb.min.z - target_radius;
+                let exp_max_z = aabb.max.z + target_radius;
+
+                if position.x > exp_min_x
+                    && position.x < exp_max_x
+                    && position.z > exp_min_z
+                    && position.z < exp_max_z
+                {
+                    let pen_neg_x = position.x - exp_min_x;
+                    let pen_pos_x = exp_max_x - position.x;
+                    let pen_neg_z = position.z - exp_min_z;
+                    let pen_pos_z = exp_max_z - position.z;
+
+                    let min_pen = pen_neg_x.min(pen_pos_x).min(pen_neg_z).min(pen_pos_z);
+                    let normal = if (min_pen - pen_neg_x).abs() < 1e-6 {
+                        position.x = exp_min_x;
+                        Vec2::NEG_X
+                    } else if (min_pen - pen_pos_x).abs() < 1e-6 {
+                        position.x = exp_max_x;
+                        Vec2::X
+                    } else if (min_pen - pen_neg_z).abs() < 1e-6 {
+                        position.z = exp_min_z;
+                        Vec2::NEG_Y
+                    } else {
+                        position.z = exp_max_z;
+                        Vec2::Y
+                    };
+                    inward += normal;
+                    adjust_horizontal_velocity_against_normal(velocity, normal, bounce_off_walls);
+                }
+            }
+        }
+    }
+
+    if inward.length_squared() > 0.0 {
+        Some(inward.normalize())
+    } else {
+        None
+    }
+}
+
 /// Picks a flipped/inward [`DodgeDirection`] on arena wall contact so bots never hug walls.
 pub fn resolve_wall_contact_direction(
     current: DodgeDirection,
@@ -864,16 +1098,18 @@ fn update_bot_dodge_ai(
     }
 }
 
-/// Fixed-timestep UE4 character movement integrator with strict arena wall clamping
+/// Fixed-timestep UE4 character movement integrator with strict map/clip wall clamping
 /// and immediate wall-contact direction flipping.
 ///
 /// Snapshots `interp.previous = interp.current` before stepping so [`interpolate_bot_transforms`]
 /// can smoothly interpolate visual positions between `FixedUpdate` ticks.
+#[allow(clippy::too_many_arguments)]
 fn integrate_bot_movement(
     time: Res<Time<Fixed>>,
     cursor_options: Option<Single<&CursorOptions, With<PrimaryWindow>>>,
     run_stats: Option<Res<RunStats>>,
     camera_transform: Option<Single<&Transform, With<Camera3d>>>,
+    map_bounds: Option<Res<ActiveMapBounds>>,
     mut rng: ResMut<BotDodgeRng>,
     mut bots: Query<(
         &Target,
@@ -894,25 +1130,48 @@ fn integrate_bot_movement(
     let player_pos = camera_transform
         .map(|t| t.translation)
         .unwrap_or(Vec3::new(0.0, 1.7, 0.0));
+    let (floor_y, ceiling_y) = map_bounds
+        .as_deref()
+        .map(|b| (b.bot_floor_y, b.bot_ceiling_y))
+        .unwrap_or((0.0, WALL_HEIGHT));
 
     for (target, profile, mut state, mut movement, mut interp) in &mut bots {
         interp.previous = interp.current;
 
-        movement.step(&mut interp.current, target.half_height(), dt);
+        movement.step_with_bounds(
+            &mut interp.current,
+            target.half_height(),
+            floor_y,
+            ceiling_y,
+            dt,
+        );
 
         if !profile.enabled {
             continue;
         }
 
         let bounce_off_walls = movement.bounce_off_walls;
-        if let Some(inward) = clamp_to_arena_bounds(
-            &mut interp.current,
-            &mut movement.velocity,
-            target.radius(),
-            ARENA_WIDTH,
-            ARENA_DEPTH,
-            bounce_off_walls,
-        ) {
+        let contact_normal = if let Some(bounds) = map_bounds.as_deref() {
+            clamp_to_map_bounds(
+                &mut interp.current,
+                &mut movement.velocity,
+                target.radius(),
+                target.half_height(),
+                bounds,
+                bounce_off_walls,
+            )
+        } else {
+            clamp_to_arena_bounds(
+                &mut interp.current,
+                &mut movement.velocity,
+                target.radius(),
+                ARENA_WIDTH,
+                ARENA_DEPTH,
+                bounce_off_walls,
+            )
+        };
+
+        if let Some(inward) = contact_normal {
             let (forward, right, _) = relative_horizontal_basis(interp.current, player_pos);
             let flipped =
                 resolve_wall_contact_direction(state.current_direction, inward, forward, right);
@@ -942,6 +1201,7 @@ pub fn interpolate_bot_transforms(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map_loader::{Aabb3, BrushKind};
 
     const DT_120HZ: f32 = 1.0 / 120.0;
 
@@ -1126,6 +1386,60 @@ mod tests {
             "bounce should reflect outward velocity"
         );
         assert!(corner_inward.x > 0.0 && corner_inward.y > 0.0);
+    }
+
+    #[test]
+    fn map_bounds_clip_box_and_hollow_cylinder_containment() {
+        let mut bounds = ActiveMapBounds::default_graybox();
+        bounds.has_embedded_map = true;
+        bounds.bot_bounds = Aabb3::new(
+            Vec3::new(-60.0, 12.0, -180.0),
+            Vec3::new(60.0, 42.0, -120.0),
+        );
+        bounds.bot_floor_y = 12.0;
+        bounds.bot_ceiling_y = 42.0;
+        bounds.movement_colliders.push(MapCollider::HollowCylinder {
+            center_xz: Vec2::new(0.0, -150.0),
+            inner_radius: 40.0,
+            outer_radius: 42.0,
+            y_min: 10.0,
+            y_max: 45.0,
+            kind: BrushKind::PlayerClip,
+        });
+
+        // Elevated floating clip box keeps bot in mid-air (above y = 12 + radius) and inside cylinder.
+        let radius = 1.5;
+        let mut pos = Vec3::new(42.5, 8.0, -150.0);
+        let mut vel = Vec3::new(-800.0, -300.0, 0.0);
+        let inward = clamp_to_map_bounds(&mut pos, &mut vel, radius, radius, &bounds, true)
+            .expect("expected radial clip-cylinder contact");
+
+        assert!((pos.y - (12.0 + radius)).abs() < 1e-5);
+        assert!(vel.y > 0.0, "bounce should reflect downward floor velocity");
+        // Starting at dist=42.5 (between mid_r=41 and outer_radius+radius=43.5): pushed out to 43.5m.
+        assert!((pos.x - 43.5).abs() < 1e-4, "expected outer push to 43.5, got {}", pos.x);
+        assert!(vel.x > 0.0, "bounce should reflect inward velocity outward");
+        assert!(inward.length() > 0.99);
+
+        // Bot starting inside the hollow cylinder gets clamped inside inner_radius - radius = 38.5m.
+        let mut inside_pos = Vec3::new(39.5, 22.0, -150.0);
+        let mut inside_vel = Vec3::new(500.0, 0.0, 0.0);
+        let inside_n = clamp_to_map_bounds(
+            &mut inside_pos,
+            &mut inside_vel,
+            radius,
+            radius,
+            &bounds,
+            false,
+        )
+        .expect("expected inner cylinder wall contact");
+        assert!(
+            (inside_pos.x - 38.5).abs() < 1e-4,
+            "expected clamped inside inner radius 38.5, got {}",
+            inside_pos.x
+        );
+        assert!(inside_n.x < -0.99);
+        assert!(inside_vel.x <= 1e-4);
     }
 
     #[test]

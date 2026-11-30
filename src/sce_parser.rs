@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use bevy::prelude::*;
 
 use crate::bot_movement::{CM_TO_METERS, DodgeProfile, UeCharacterMovement};
+use crate::map_loader::{
+    ParsedMap, extract_map_data_section, parse_embedded_map, ue4_cm_to_bevy_meters,
+};
+use crate::player_camera::CAMERA_EYE_HEIGHT;
 
 /// Default scenario directory containing KovaaK's `.sce` files.
 pub const DEFAULT_SCENARIOS_DIR: &str = "test_scenarios";
@@ -43,17 +47,18 @@ pub enum HitboxShape {
 impl HitboxShape {
     /// Constructs a [`HitboxShape`] from total height and radius (in meters).
     ///
-    /// Uses a sphere when `height_m <= radius_m * 2.1`, otherwise a vertical capsule.
+    /// `MainBBHeight` is total height in cm, so capsule `half_length = (height * 0.5 - radius).max(0.0)`
+    /// in meters. Uses a sphere when `height_m <= radius_m * 2.1`, otherwise a vertical capsule.
     pub fn from_dimensions_meters(radius_m: f32, height_m: f32) -> Self {
         let radius = radius_m.max(0.05);
         let height = height_m.max(radius * 2.0);
         if height <= radius * SPHERE_HEIGHT_TO_RADIUS_THRESHOLD + 1e-4 {
             Self::Sphere { radius }
         } else {
-            let cylinder_length = (height - 2.0 * radius).max(0.0);
+            let half_length = (height * 0.5 - radius).max(0.0);
             Self::Capsule {
                 radius,
-                half_length: cylinder_length * 0.5,
+                half_length,
             }
         }
     }
@@ -87,12 +92,18 @@ impl HitboxShape {
 pub struct WeaponConfig {
     pub name: String,
     pub category: WeaponCategory,
-    /// Minimum time between consecutive shots in seconds.
+    /// Minimum time between consecutive shots in seconds (`0.0` = uncapped for `SemiAuto`).
     pub time_between_shots: f32,
     /// Damage applied per hitscan shot.
     pub damage_per_shot: f32,
     /// Magazine capacity (`0` means infinite magazine / no reloading).
     pub magazine_max: u32,
+    /// Ammo consumed per shot (`0` means shots do not consume magazine ammo).
+    pub ammo_per_shot: u32,
+    /// Rounds immediately refunded to the magazine on killing a target (`AmmoReloadedOnKill`).
+    pub ammo_reloaded_on_kill: u32,
+    /// Whether killing a target cancels an active reload (`CancelReloadOnKill`).
+    pub cancel_reload_on_kill: bool,
     /// Reload duration in seconds when magazine empties.
     pub reload_time: f32,
 }
@@ -102,9 +113,12 @@ impl Default for WeaponConfig {
         Self {
             name: "Default SemiAuto".into(),
             category: WeaponCategory::SemiAuto,
-            time_between_shots: 0.1,
+            time_between_shots: 0.0,
             damage_per_shot: 100.0,
             magazine_max: 0,
+            ammo_per_shot: 1,
+            ammo_reloaded_on_kill: 0,
+            cancel_reload_on_kill: false,
             reload_time: 0.5,
         }
     }
@@ -133,10 +147,12 @@ impl Default for ScoringConfig {
 pub struct TargetBotConfig {
     pub name: String,
     pub hitbox: HitboxShape,
-    /// Hitbox radius in Bevy meters.
+    /// Hitbox radius in Bevy meters (after applying `visual_scale`).
     pub radius_m: f32,
-    /// Hitbox total height in Bevy meters.
+    /// Hitbox total height in Bevy meters (after applying `visual_scale`).
     pub height_m: f32,
+    /// Scale multiplier parsed from `VisualScale` (defaults to `1.0`).
+    pub visual_scale: f32,
     pub max_health: f32,
     pub invincible: bool,
     /// Health change per second (`> 0` regenerates after delay; `< 0` decays timed reflex targets).
@@ -155,10 +171,14 @@ pub struct TargetBotConfig {
     pub no_dodging: bool,
     /// When `true`, targets float in 3D space without gravity or floor clamping.
     pub floating: bool,
-    /// Minimum spawn offset converted from UE4 cm `(X, Y, Z)` to Bevy meters `(X, Z_up -> Y, Y -> Z)`.
+    /// Minimum spawn offset converted from UE4 cm `(X_fwd, Y_right, Z_up)` to Bevy meters `(X_right, Y_up, -Z_fwd)`.
     pub spawn_offset_min: Vec3,
-    /// Maximum spawn offset converted from UE4 cm `(X, Y, Z)` to Bevy meters `(X, Z_up -> Y, Y -> Z)`.
+    /// Maximum spawn offset converted from UE4 cm `(X_fwd, Y_right, Z_up)` to Bevy meters `(X_right, Y_up, -Z_fwd)`.
     pub spawn_offset_max: Vec3,
+    /// Optional minimum spawn distance in Bevy meters (`SpawnDistanceMin` converted from cm).
+    pub spawn_distance_min_m: Option<f32>,
+    /// Optional maximum spawn distance in Bevy meters (`SpawnDistanceMax` converted from cm).
+    pub spawn_distance_max_m: Option<f32>,
 }
 
 impl Default for TargetBotConfig {
@@ -169,6 +189,7 @@ impl Default for TargetBotConfig {
             hitbox,
             radius_m: 0.45,
             height_m: 0.90,
+            visual_scale: 1.0,
             max_health: 100.0,
             invincible: false,
             health_regen_per_sec: 0.0,
@@ -181,6 +202,8 @@ impl Default for TargetBotConfig {
             floating: true,
             spawn_offset_min: Vec3::ZERO,
             spawn_offset_max: Vec3::ZERO,
+            spawn_distance_min_m: None,
+            spawn_distance_max_m: None,
         }
     }
 }
@@ -191,6 +214,20 @@ pub struct LoadedScenario {
     pub name: String,
     pub source_path: Option<PathBuf>,
     pub map_name: String,
+    /// KovaaK's `MapScale` multiplier applied to raw embedded map units before `cm -> m` conversion.
+    pub map_scale: f32,
+    /// Scenario `PlayerTeam` (`1` = Team A / TeamMask 1, `2` = Team B / TeamMask 2).
+    pub player_team: u8,
+    /// Resolved player `[Character Profile]` name (for matching JSON `PermittedCharacterProfiles`).
+    pub player_profile_name: String,
+    /// Player camera vertical eye offset above the `PlayerSpawn` anchor in Bevy meters.
+    pub player_eye_height_m: f32,
+    /// Player spawn offset midpoint (from player `[Character Profile]` `SpawnOffsetMin`/`Max`) in Bevy meters.
+    pub player_spawn_offset_m: Vec3,
+    /// Primary target `[Character Profile]` name (for matching JSON `PermittedCharacterProfiles`).
+    pub target_char_name: String,
+    /// Parsed embedded map geometry and spawn entities (`None` falls back to default graybox room).
+    pub embedded_map: Option<ParsedMap>,
     pub time_limit: f32,
     pub bot_count: usize,
     pub scoring: ScoringConfig,
@@ -211,6 +248,13 @@ impl LoadedScenario {
             name: "Default Static 6 Targets".into(),
             source_path: None,
             map_name: "graybox_arena".into(),
+            map_scale: 1.0,
+            player_team: 1,
+            player_profile_name: "Player".into(),
+            player_eye_height_m: CAMERA_EYE_HEIGHT,
+            player_spawn_offset_m: Vec3::ZERO,
+            target_char_name: "Target".into(),
+            embedded_map: None,
             time_limit: 60.0,
             bot_count: 6,
             scoring: ScoringConfig::default(),
@@ -382,8 +426,9 @@ fn get_bool(map: &IniSection, keys: &[&str]) -> Option<bool> {
     None
 }
 
-/// Parses a UE4 vector string (`X=-300.000 Y=0.000 Z=100.000` or `x,y,z`) and converts
-/// from UE4 centimeters `(X, Y, Z_up)` to Bevy meters `(X, Y_up, Z)`.
+/// Parses a UE4 vector string (`X=-300.000 Y=0.000 Z=100.000` or `x,y,z`) in centimeters and
+/// converts from UE4 left-handed Z-up `(X_fwd, Y_right, Z_up)` to Bevy right-handed Y-up meters
+/// `(X_right = Y_ue, Y_up = Z_ue, Z = -X_ue) * 0.01`.
 pub fn parse_ue_vec3_to_bevy_meters(raw: &str) -> Option<Vec3> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -410,10 +455,12 @@ pub fn parse_ue_vec3_to_bevy_meters(raw: &str) -> Option<Vec3> {
     }
 
     if ue_x.is_some() || ue_y.is_some() || ue_z.is_some() {
-        let x = ue_x.unwrap_or(0.0) * CM_TO_METERS;
-        let y_up = ue_z.unwrap_or(0.0) * CM_TO_METERS;
-        let z = ue_y.unwrap_or(0.0) * CM_TO_METERS;
-        return Some(Vec3::new(x, y_up, z));
+        let ue_cm = Vec3::new(
+            ue_x.unwrap_or(0.0),
+            ue_y.unwrap_or(0.0),
+            ue_z.unwrap_or(0.0),
+        );
+        return Some(ue4_cm_to_bevy_meters(ue_cm));
     }
 
     // Fallback: plain comma-separated `x,y,z` in UE4 cm.
@@ -423,11 +470,7 @@ pub fn parse_ue_vec3_to_bevy_meters(raw: &str) -> Option<Vec3> {
         .filter(|v| v.is_finite())
         .collect();
     if nums.len() >= 3 {
-        return Some(Vec3::new(
-            nums[0] * CM_TO_METERS,
-            nums[2] * CM_TO_METERS,
-            nums[1] * CM_TO_METERS,
-        ));
+        return Some(ue4_cm_to_bevy_meters(Vec3::new(nums[0], nums[1], nums[2])));
     }
 
     None
@@ -505,6 +548,13 @@ pub fn parse_sce(
     let map_name = get_str(&doc.scenario, &["MapName"])
         .unwrap_or("graybox_arena")
         .to_string();
+    let map_scale = get_f32(&doc.scenario, &["MapScale"])
+        .filter(|&s| s > 0.0)
+        .unwrap_or(1.0);
+    let player_team = match get_u32(&doc.scenario, &["PlayerTeam"]) {
+        Some(2) => 2,
+        _ => 1,
+    };
     let time_limit = get_f32(&doc.scenario, &["Timelimit", "TimeLimit"])
         .filter(|&t| t > 0.0)
         .unwrap_or(60.0);
@@ -517,15 +567,50 @@ pub fn parse_sce(
         score_per_hit: get_f32(&doc.scenario, &["ScorePerHit"]).unwrap_or(0.0),
     };
 
-    // 1. Resolve player character profile and linked weapon profile.
-    let player_profile_name = get_str(&doc.scenario, &["PlayerProfile"]).or_else(|| {
+    // 1. Resolve player character profile, eye height, spawn offset, and linked weapon profile.
+    let player_profile_name_opt = get_str(&doc.scenario, &["PlayerProfile"]).or_else(|| {
         get_str(&doc.scenario, &["PlayerCharacters"])
             .and_then(|s| split_semicolon_list(s).into_iter().next())
     });
 
-    let player_char = player_profile_name
+    let player_char = player_profile_name_opt
         .and_then(|name| find_section_by_name(char_profiles, name))
         .or_else(|| char_profiles.first());
+
+    let resolved_player_profile_name = player_char
+        .and_then(|c| get_str(c, &["Name"]))
+        .or(player_profile_name_opt)
+        .unwrap_or("Player")
+        .to_string();
+
+    // UE4/KovaaK's player camera height above spawn anchor:
+    // `half_bb_height + CameraOffset.Z` (in cm -> m). Falls back to `CAMERA_EYE_HEIGHT` when omitted.
+    let player_eye_height_m = if let Some(pchar) = player_char {
+        let bb_height_cm = get_f32(pchar, &["MainBBHeight"])
+            .or_else(|| get_f32(pchar, &["CapsuleHalfHeight"]).map(|h| h * 2.0));
+        let cam_offset_m = get_str(pchar, &["CameraOffset"])
+            .and_then(parse_ue_vec3_to_bevy_meters)
+            .unwrap_or(Vec3::ZERO);
+        if let Some(h_cm) = bb_height_cm {
+            (h_cm * 0.5 * CM_TO_METERS + cam_offset_m.y).max(0.0)
+        } else {
+            CAMERA_EYE_HEIGHT
+        }
+    } else {
+        CAMERA_EYE_HEIGHT
+    };
+
+    let player_spawn_offset_m = if let Some(pchar) = player_char {
+        let off_min = get_str(pchar, &["SpawnOffsetMin"])
+            .and_then(parse_ue_vec3_to_bevy_meters)
+            .unwrap_or(Vec3::ZERO);
+        let off_max = get_str(pchar, &["SpawnOffsetMax"])
+            .and_then(parse_ue_vec3_to_bevy_meters)
+            .unwrap_or(off_min);
+        (off_min + off_max) * 0.5
+    } else {
+        Vec3::ZERO
+    };
 
     let player_weapon_name = player_char
         .and_then(|c| get_str(c, &["WeaponProfileNames"]))
@@ -598,6 +683,11 @@ pub fn parse_sce(
                 .or(player_char)
         });
 
+    let target_char_name = target_char
+        .and_then(|c| get_str(c, &["Name"]))
+        .unwrap_or("Target")
+        .to_string();
+
     let target = parse_target_bot_config(
         primary_bot,
         target_char,
@@ -605,10 +695,21 @@ pub fn parse_sce(
         scenario_invincible_bots,
     );
 
+    // 4. Parse embedded map block (`[Map Data]`) if present.
+    let embedded_map =
+        extract_map_data_section(content).and_then(|raw| parse_embedded_map(raw, map_scale));
+
     Ok(LoadedScenario {
         name: scenario_name,
         source_path,
         map_name,
+        map_scale,
+        player_team,
+        player_profile_name: resolved_player_profile_name,
+        player_eye_height_m,
+        player_spawn_offset_m,
+        target_char_name,
+        embedded_map,
         time_limit,
         bot_count,
         scoring,
@@ -639,13 +740,25 @@ fn parse_weapon_config(weapon_sec: Option<&IniSection>) -> WeaponConfig {
         }
     };
 
-    let time_between_shots = get_f32(sec, &["TimeBetweenShots"])
-        .unwrap_or(0.1)
-        .max(0.005);
+    // For SemiAuto weapons, only enforce TimeBetweenShots when explicitly configured (> 0.0).
+    // For FullyAuto weapons, clamp to a safe positive cadence so hold-to-fire cannot spin.
+    let time_between_shots = match category {
+        WeaponCategory::FullyAuto => get_f32(sec, &["TimeBetweenShots"])
+            .filter(|&t| t > 0.0)
+            .unwrap_or(0.1)
+            .max(0.005),
+        WeaponCategory::SemiAuto => get_f32(sec, &["TimeBetweenShots"])
+            .filter(|&t| t > 0.0)
+            .unwrap_or(0.0),
+    };
+
     let damage_per_shot = get_f32(sec, &["DamagePerShot", "Damage"])
         .unwrap_or(100.0)
         .max(0.0);
     let magazine_max = get_u32(sec, &["MagazineMax"]).unwrap_or(0);
+    let ammo_per_shot = get_u32(sec, &["AmmoPerShot"]).unwrap_or(1);
+    let ammo_reloaded_on_kill = get_u32(sec, &["AmmoReloadedOnKill"]).unwrap_or(0);
+    let cancel_reload_on_kill = get_bool(sec, &["CancelReloadOnKill"]).unwrap_or(false);
     let reload_time = get_f32(
         sec,
         &["ReloadTimeFromEmpty", "ReloadTime", "ReloadTimeFromPartial"],
@@ -659,6 +772,9 @@ fn parse_weapon_config(weapon_sec: Option<&IniSection>) -> WeaponConfig {
         time_between_shots,
         damage_per_shot,
         magazine_max,
+        ammo_per_shot,
+        ammo_reloaded_on_kill,
+        cancel_reload_on_kill,
         reload_time,
     }
 }
@@ -691,7 +807,14 @@ fn parse_target_bot_config(
         None
     };
 
-    // Hitbox dimensions (UE4 cm -> Bevy meters).
+    // Hitbox dimensions (UE4 cm -> Bevy meters) scaled by `VisualScale` so visual mesh and
+    // raycast collider always match 1:1.
+    let visual_scale = char_sec
+        .and_then(|c| get_f32(c, &["VisualScale"]))
+        .or_else(|| bot_sec.and_then(|b| get_f32(b, &["VisualScale"])))
+        .filter(|&s| s > 0.0)
+        .unwrap_or(1.0);
+
     let radius_cm = char_sec
         .and_then(|c| get_f32(c, &["MainBBRadius", "CapsuleRadius"]))
         .filter(|&r| r > 0.0)
@@ -705,8 +828,8 @@ fn parse_target_bot_config(
         .filter(|&h| h > 0.0)
         .unwrap_or(radius_cm * 2.0);
 
-    let radius_m = (radius_cm * CM_TO_METERS).max(0.05);
-    let height_m = (height_cm * CM_TO_METERS).max(radius_m * 2.0);
+    let radius_m = (radius_cm * CM_TO_METERS * visual_scale).max(0.05);
+    let height_m = (height_cm * CM_TO_METERS * visual_scale).max(radius_m * 2.0);
     let hitbox = HitboxShape::from_dimensions_meters(radius_m, height_m);
 
     // Health & regeneration.
@@ -804,24 +927,44 @@ fn parse_target_bot_config(
         }
     };
 
-    // Spawn offset bounds (UE4 cm -> Bevy meters).
-    let spawn_offset_min = char_sec
-        .and_then(|c| get_str(c, &["SpawnOffsetMin"]))
+    // Spawn offset and distance bounds (UE4 cm -> Bevy meters). Check `[Bot Profile]` first,
+    // then fall back to `[Character Profile]` where KovaaK's stores `SpawnOffsetMin`/`Max`.
+    let spawn_offset_min = bot_sec
+        .and_then(|b| get_str(b, &["SpawnOffsetMin"]))
+        .or_else(|| char_sec.and_then(|c| get_str(c, &["SpawnOffsetMin"])))
         .and_then(parse_ue_vec3_to_bevy_meters)
         .unwrap_or(default_target.spawn_offset_min);
-    let spawn_offset_max = char_sec
-        .and_then(|c| get_str(c, &["SpawnOffsetMax"]))
+    let spawn_offset_max = bot_sec
+        .and_then(|b| get_str(b, &["SpawnOffsetMax"]))
+        .or_else(|| char_sec.and_then(|c| get_str(c, &["SpawnOffsetMax"])))
         .and_then(parse_ue_vec3_to_bevy_meters)
         .unwrap_or(spawn_offset_min);
 
     let min_bounds = spawn_offset_min.min(spawn_offset_max);
     let max_bounds = spawn_offset_min.max(spawn_offset_max);
 
+    let raw_spawn_dist_min = bot_sec
+        .and_then(|b| get_f32(b, &["SpawnDistanceMin"]))
+        .or_else(|| char_sec.and_then(|c| get_f32(c, &["SpawnDistanceMin"])))
+        .filter(|&d| d > 0.0)
+        .map(|d| d * CM_TO_METERS);
+    let raw_spawn_dist_max = bot_sec
+        .and_then(|b| get_f32(b, &["SpawnDistanceMax"]))
+        .or_else(|| char_sec.and_then(|c| get_f32(c, &["SpawnDistanceMax"])))
+        .filter(|&d| d > 0.0)
+        .map(|d| d * CM_TO_METERS);
+    let (spawn_distance_min_m, spawn_distance_max_m) =
+        match (raw_spawn_dist_min, raw_spawn_dist_max) {
+            (Some(a), Some(b)) if b < a => (Some(b), Some(a)),
+            other => other,
+        };
+
     TargetBotConfig {
         name: bot_name,
         hitbox,
         radius_m: hitbox.radius(),
         height_m: hitbox.total_height(),
+        visual_scale,
         max_health,
         invincible,
         health_regen_per_sec,
@@ -834,6 +977,8 @@ fn parse_target_bot_config(
         floating,
         spawn_offset_min: min_bounds,
         spawn_offset_max: max_bounds,
+        spawn_distance_min_m,
+        spawn_distance_max_m,
     }
 }
 
@@ -1080,7 +1225,7 @@ ReloadTimeFromEmpty=1.2
             loaded.target.hitbox,
             HitboxShape::Capsule {
                 radius: 0.58,
-                half_length: (3.20 - 2.0 * 0.58) * 0.5,
+                half_length: (3.20_f32 * 0.5 - 0.58).max(0.0),
             }
         );
 
@@ -1097,9 +1242,9 @@ ReloadTimeFromEmpty=1.2
         assert!((loaded.target.dodge.max_strafe_time - 1.4).abs() < 1e-5);
         assert!((loaded.target.dodge.jump_frequency - 0.25).abs() < 1e-5);
 
-        // UE4 (X, Y, Z_up) cm -> Bevy (X, Y_up, Z) meters
-        assert_eq!(loaded.target.spawn_offset_min, Vec3::new(-3.0, -1.0, -2.0));
-        assert_eq!(loaded.target.spawn_offset_max, Vec3::new(3.0, 1.5, 2.0));
+        // UE4 (X_fwd, Y_right, Z_up) cm -> Bevy (X_right=Y_ue, Y_up=Z_ue, Z=-X_ue) meters
+        assert_eq!(loaded.target.spawn_offset_min, Vec3::new(-2.0, -1.0, -3.0));
+        assert_eq!(loaded.target.spawn_offset_max, Vec3::new(2.0, 1.5, 3.0));
     }
 
     #[test]
@@ -1172,6 +1317,72 @@ ReloadTime=0.75
             }
             other => panic!("expected Capsule, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn visual_scale_bot_spawn_bounds_and_uncapped_semiauto_parse_accurately() {
+        let sce = "Name=Scaled Bot Test
+Timelimit=60.0
+PlayerProfile=P
+AddedBots=ScaledBot.bot
+
+[Bot Profile]
+Name=ScaledBot
+CharacterProfile=ScaledChar
+SpawnOffsetMin=X=-250.0 Y=-100.0 Z=50.0
+SpawnOffsetMax=X=250.0 Y=100.0 Z=200.0
+SpawnDistanceMin=600.0
+SpawnDistanceMax=950.0
+
+[Character Profile]
+Name=P
+WeaponProfileNames=InstantClick
+
+[Character Profile]
+Name=ScaledChar
+MainBBRadius=40.0
+MainBBHeight=200.0
+VisualScale=1.5
+MaxHealth=50.0
+
+[Weapon Profile]
+Name=InstantClick
+Category=SemiAuto
+DamagePerShot=25.0
+MagazineMax=3
+AmmoPerShot=1
+AmmoReloadedOnKill=3
+CancelReloadOnKill=true
+";
+
+        let loaded = parse_sce(sce, "fallback", None).expect("expected valid parse");
+        assert!((loaded.target.visual_scale - 1.5).abs() < 1e-6);
+        assert!((loaded.target.radius_m - 0.60).abs() < 1e-5);
+        assert!((loaded.target.height_m - 3.00).abs() < 1e-5);
+        match loaded.target.hitbox {
+            HitboxShape::Capsule {
+                radius,
+                half_length,
+            } => {
+                assert!((radius - 0.60).abs() < 1e-5);
+                assert!((half_length - 0.90).abs() < 1e-5);
+            }
+            other => panic!("expected scaled Capsule, got {other:?}"),
+        }
+
+        // `[Bot Profile]` spawn offsets & distances (UE4 -> Bevy)
+        assert_eq!(loaded.target.spawn_offset_min, Vec3::new(-1.0, 0.5, -2.5));
+        assert_eq!(loaded.target.spawn_offset_max, Vec3::new(1.0, 2.0, 2.5));
+        assert_eq!(loaded.target.spawn_distance_min_m, Some(6.0));
+        assert_eq!(loaded.target.spawn_distance_max_m, Some(9.5));
+
+        // Unconfigured SemiAuto `TimeBetweenShots` defaults to 0.0 (no artificial lockout).
+        assert_eq!(loaded.weapon.category, WeaponCategory::SemiAuto);
+        assert_eq!(loaded.weapon.time_between_shots, 0.0);
+        assert_eq!(loaded.weapon.magazine_max, 3);
+        assert_eq!(loaded.weapon.ammo_per_shot, 1);
+        assert_eq!(loaded.weapon.ammo_reloaded_on_kill, 3);
+        assert!(loaded.weapon.cancel_reload_on_kill);
     }
 
     #[test]
@@ -1304,6 +1515,46 @@ ReloadTime=0.75
         }
 
         // Spot-check diverse real scenarios if present in `test_scenarios/`.
+        if let Some(s) = scenarios
+            .iter()
+            .find(|s| s.name == "1w3ts Pasu Perfected Micro Goated Larger")
+        {
+            assert_eq!(s.bot_count, 3);
+            assert!((s.map_scale - 4.0).abs() < 1e-5);
+            assert_eq!(s.target.hitbox, HitboxShape::Sphere { radius: 1.50 });
+            assert!((s.target.radius_m - 1.50).abs() < 1e-5);
+            assert!((s.target.height_m - 3.00).abs() < 1e-5);
+            assert!((s.player_eye_height_m - 0.0).abs() < 1e-5);
+            assert!(s.embedded_map.is_some());
+        }
+
+        if let Some(s) = scenarios.iter().find(|s| s.name == "ww4t Voltaic") {
+            assert_eq!(s.bot_count, 4);
+            assert_eq!(s.weapon.category, WeaponCategory::SemiAuto);
+            assert!((s.weapon.damage_per_shot - 25.0).abs() < 1e-5);
+            assert!((s.weapon.time_between_shots - 0.1).abs() < 1e-5);
+            assert_eq!(s.weapon.magazine_max, 3);
+            assert_eq!(s.weapon.ammo_reloaded_on_kill, 3);
+            assert!(s.weapon.cancel_reload_on_kill);
+            assert_eq!(s.target.hitbox, HitboxShape::Sphere { radius: 0.50 });
+            assert!((s.target.max_health - 1.0).abs() < 1e-5);
+        }
+
+        if let Some(s) = scenarios.iter().find(|s| s.name == "SmoothBot Perfected") {
+            assert_eq!(s.bot_count, 1);
+            assert_eq!(s.weapon.category, WeaponCategory::FullyAuto);
+            assert!((s.target.radius_m - 0.90).abs() < 1e-4);
+            assert!((s.target.height_m - 5.00).abs() < 1e-4);
+            assert_eq!(
+                s.target.hitbox,
+                HitboxShape::Capsule {
+                    radius: 0.90,
+                    half_length: 1.60,
+                }
+            );
+            assert!((s.target.max_health - 300.0).abs() < 1e-4);
+        }
+
         if let Some(s) = scenarios.iter().find(|s| s.name == "1wall 6targets small") {
             assert_eq!(s.bot_count, 6);
             assert_eq!(s.weapon.category, WeaponCategory::SemiAuto);

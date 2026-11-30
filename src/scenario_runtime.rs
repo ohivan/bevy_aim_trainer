@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::bot_movement::{BotDodgeRng, CM_TO_METERS, InterpolatedTranslation, init_dodge_state};
+use crate::map_loader::{ActiveMapBounds, MapCollider};
 use crate::player_camera::{rotate_camera, toggle_cursor_lock};
 use crate::sce_parser::{
     HitboxShape, LoadedScenario, TargetBotConfig, WeaponCategory, WeaponConfig,
@@ -13,6 +14,7 @@ use crate::scenario_selector::{ScenarioChanged, ScenarioSelectorState};
 use crate::{ARENA_DEPTH, ARENA_WIDTH, WALL_HEIGHT};
 
 pub const DEFAULT_RUN_DURATION_SECS: f32 = 60.0;
+pub const HIT_FLASH_DURATION_SECS: f32 = 0.06;
 
 pub const TARGET_PLANE_Z: f32 = -10.5;
 pub const SPAWN_X_MIN: f32 = -5.0;
@@ -26,19 +28,31 @@ pub const MIN_TARGET_SPACING_MULTIPLIER: f32 = 2.5;
 const MAX_SPAWN_ATTEMPTS: usize = 256;
 const MAX_AUTO_SHOTS_PER_FRAME: usize = 8;
 
+pub(crate) const TARGET_BASE_COLOR: Color = Color::srgb(0.92, 0.22, 0.22);
+pub(crate) const TARGET_HIT_FLASH_COLOR: Color = Color::srgb(1.0, 0.96, 0.45);
+pub(crate) const CROSSHAIR_BASE_COLOR: Color = Color::WHITE;
+pub(crate) const CROSSHAIR_HIT_FLASH_COLOR: Color = Color::srgb(1.0, 0.92, 0.25);
+
 /// Gameplay runtime plugin: scenario-driven target spawning, multi-mode weapon firing
-/// (`SemiAuto` & `FullyAuto`), ray-sphere/ray-capsule hitscan, health regen/decay, scoring, and HUD.
+/// (`SemiAuto` & `FullyAuto`), ray-sphere/ray-capsule hitscan, hit confirmation flash,
+/// health regen/decay, scoring, and HUD.
 pub struct ScenarioRuntimePlugin;
 
 impl Plugin for ScenarioRuntimePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RunStats>()
             .init_resource::<WeaponState>()
+            .init_resource::<CrosshairHitFlash>()
             .init_resource::<TargetRng>()
             .add_systems(Startup, (setup_targets, setup_hud))
             .add_systems(
                 Update,
-                (tick_run_timer, tick_target_health, handle_shooting)
+                (
+                    tick_run_timer,
+                    tick_target_health,
+                    tick_hit_feedback,
+                    handle_shooting,
+                )
                     .chain()
                     .after(rotate_camera)
                     .before(toggle_cursor_lock),
@@ -54,7 +68,7 @@ impl Plugin for ScenarioRuntimePlugin {
 }
 
 /// Shootable target component supporting both spheres and vertical capsules,
-/// invincibility, and positive/negative health regeneration.
+/// invincibility, hit-confirmation flash timing, and positive/negative health regeneration.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct Target {
     pub health: f32,
@@ -64,6 +78,8 @@ pub struct Target {
     pub health_regen_per_sec: f32,
     pub health_regen_delay: f32,
     pub time_since_last_hit: f32,
+    /// Remaining duration (in seconds) of the brief material flash on non-lethal hits.
+    pub hit_flash_timer: f32,
 }
 
 impl Target {
@@ -76,6 +92,7 @@ impl Target {
             health_regen_per_sec: cfg.health_regen_per_sec,
             health_regen_delay: cfg.health_regen_delay,
             time_since_last_hit: 0.0,
+            hit_flash_timer: 0.0,
         }
     }
 
@@ -150,14 +167,23 @@ impl WeaponState {
     }
 }
 
-/// Shared mesh and material handles for spawning targets without reallocating per kill.
-#[derive(Resource)]
-pub(crate) struct TargetAssets {
-    mesh: Handle<Mesh>,
-    material: Handle<StandardMaterial>,
+/// Tracks the brief crosshair dot hit-confirmation flash timer.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct CrosshairHitFlash {
+    pub remaining: f32,
 }
 
-fn build_target_mesh(meshes: &mut Assets<Mesh>, shape: HitboxShape) -> Handle<Mesh> {
+/// Shared mesh and material handles for spawning targets without reallocating per shot or kill.
+#[derive(Resource)]
+pub(crate) struct TargetAssets {
+    pub(crate) shape: HitboxShape,
+    pub(crate) mesh: Handle<Mesh>,
+    pub(crate) base_material: Handle<StandardMaterial>,
+    pub(crate) hit_flash_material: Handle<StandardMaterial>,
+}
+
+/// Builds a Bevy primitive mesh whose exact geometry matches `shape` 1:1 at `Transform::scale == Vec3::ONE`.
+pub(crate) fn build_target_mesh(meshes: &mut Assets<Mesh>, shape: HitboxShape) -> Handle<Mesh> {
     match shape {
         HitboxShape::Sphere { radius } => meshes.add(Sphere::new(radius)),
         HitboxShape::Capsule {
@@ -203,6 +229,15 @@ impl TargetRng {
         (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)
     }
 
+    /// Returns a uniform index in `0..len` (returns `0` when `len == 0`).
+    fn gen_index(&mut self, len: usize) -> usize {
+        if len <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % len
+        }
+    }
+
     /// Returns a uniform `f32` in `[min, max)` (safely returns `min` when `max <= min`).
     pub fn range_f32(&mut self, min: f32, max: f32) -> f32 {
         if max <= min {
@@ -214,16 +249,19 @@ impl TargetRng {
 }
 
 #[derive(Component)]
-struct ScenarioHudText;
+pub(crate) struct CrosshairDot;
 
 #[derive(Component)]
-struct ScoreHudText;
+pub(crate) struct ScenarioHudText;
 
 #[derive(Component)]
-struct AccuracyHudText;
+pub(crate) struct ScoreHudText;
 
 #[derive(Component)]
-struct TimeHudText;
+pub(crate) struct AccuracyHudText;
+
+#[derive(Component)]
+pub(crate) struct TimeHudText;
 
 #[derive(Component)]
 struct FinishedBanner;
@@ -383,6 +421,13 @@ fn is_valid_spawn_position(candidate: Vec3, existing: &[Vec3], min_distance: f32
         .all(|&other| candidate.distance(other) >= min_distance)
 }
 
+fn nearest_distance(candidate: Vec3, existing: &[Vec3]) -> f32 {
+    existing
+        .iter()
+        .map(|&other| candidate.distance(other))
+        .fold(f32::INFINITY, f32::min)
+}
+
 fn sample_position_in_box(
     existing: &[Vec3],
     radius: f32,
@@ -435,10 +480,7 @@ fn sample_position_in_box(
                     min_bound.z + (iz as f32 / grid_z as f32) * (max_bound.z - min_bound.z)
                 };
                 let candidate = Vec3::new(x, y, z);
-                let nearest = existing
-                    .iter()
-                    .map(|&other| candidate.distance(other))
-                    .fold(f32::INFINITY, f32::min);
+                let nearest = nearest_distance(candidate, existing);
                 if nearest > best_min_dist {
                     best_min_dist = nearest;
                     best_pos = candidate;
@@ -450,10 +492,110 @@ fn sample_position_in_box(
     best_pos
 }
 
-/// Computes the graybox-clamped spawn volume `(min_bound, max_bound)` for a [`LoadedScenario`]
-/// and samples a non-overlapping target position within it.
+fn clamp_spawn_candidate_to_map(
+    mut pos: Vec3,
+    safe_min: Vec3,
+    safe_max: Vec3,
+    radius: f32,
+    half_h: f32,
+    map_bounds: &ActiveMapBounds,
+) -> Vec3 {
+    pos = pos.clamp(safe_min, safe_max);
+
+    let bot_y_min = pos.y - half_h + 0.05;
+    let bot_y_max = pos.y + half_h - 0.05;
+
+    for collider in &map_bounds.movement_colliders {
+        match *collider {
+            MapCollider::HollowCylinder {
+                center_xz,
+                inner_radius,
+                outer_radius,
+                y_min,
+                y_max,
+                kind,
+            } => {
+                if !kind.blocks_movement() || y_max < bot_y_min || y_min > bot_y_max {
+                    continue;
+                }
+                let p_xz = Vec2::new(pos.x, pos.z);
+                let offset = p_xz - center_xz;
+                let dist = offset.length();
+                if dist <= 1e-4 {
+                    continue;
+                }
+                let radial = offset / dist;
+                let mid_r = (inner_radius + outer_radius) * 0.5;
+                if dist < mid_r {
+                    let max_r = (inner_radius - radius).max(0.0);
+                    if dist > max_r {
+                        let clamped = center_xz + radial * max_r;
+                        pos.x = clamped.x;
+                        pos.z = clamped.y;
+                    }
+                } else {
+                    let min_r = outer_radius + radius;
+                    if dist < min_r {
+                        let clamped = center_xz + radial * min_r;
+                        pos.x = clamped.x;
+                        pos.z = clamped.y;
+                    }
+                }
+            }
+            MapCollider::SolidCylinder {
+                center_xz,
+                radius: cyl_r,
+                y_min,
+                y_max,
+                kind,
+            } => {
+                if !kind.blocks_movement() || y_max < bot_y_min || y_min > bot_y_max {
+                    continue;
+                }
+                let p_xz = Vec2::new(pos.x, pos.z);
+                let offset = p_xz - center_xz;
+                let dist = offset.length();
+                let min_r = cyl_r + radius;
+                if dist < min_r {
+                    let radial = if dist > 1e-4 { offset / dist } else { Vec2::X };
+                    let clamped = center_xz + radial * min_r;
+                    pos.x = clamped.x;
+                    pos.z = clamped.y;
+                }
+            }
+            MapCollider::Box { .. } => {}
+        }
+    }
+
+    pos.clamp(safe_min, safe_max)
+}
+
+fn within_distance_band(
+    candidate: Vec3,
+    player_pos: Vec3,
+    dist_min: Option<f32>,
+    dist_max: Option<f32>,
+) -> bool {
+    let d_horiz = Vec2::new(candidate.x - player_pos.x, candidate.z - player_pos.z).length();
+    if let Some(min_d) = dist_min
+        && d_horiz < min_d
+    {
+        return false;
+    }
+    if let Some(max_d) = dist_max
+        && d_horiz > max_d
+    {
+        return false;
+    }
+    true
+}
+
+/// Samples a non-overlapping target spawn position for `scenario` using the active embedded map's
+/// bot spawn points/volumes, playable/clip bounds, and `MinTargetDistance`/`MaxTargetDistance`
+/// (falling back to the classic graybox arena bounds when no embedded map is present).
 pub fn sample_spawn_position_for_scenario(
     scenario: &LoadedScenario,
+    map_bounds: &ActiveMapBounds,
     existing: &[Vec3],
     rng: &mut TargetRng,
 ) -> Vec3 {
@@ -461,6 +603,138 @@ pub fn sample_spawn_position_for_scenario(
     let radius = cfg.hitbox.radius();
     let half_h = cfg.hitbox.half_height();
 
+    let configured_dist_min = cfg.spawn_distance_min_m.or_else(|| {
+        (cfg.dodge.min_distance_cm > 0.0).then_some(cfg.dodge.min_distance_cm * CM_TO_METERS)
+    });
+    let configured_dist_max = cfg.spawn_distance_max_m.or_else(|| {
+        (cfg.dodge.max_distance_cm > 0.0).then_some(cfg.dodge.max_distance_cm * CM_TO_METERS)
+    });
+
+    if map_bounds.has_embedded_map {
+        let bounds = map_bounds.bot_bounds;
+        let span_x = (bounds.max.x - bounds.min.x).max(0.0);
+        let span_z = (bounds.max.z - bounds.min.z).max(0.0);
+        let margin_x = radius.min(span_x * 0.45);
+        let margin_z = radius.min(span_z * 0.45);
+
+        let safe_min_y = map_bounds.bot_floor_y + half_h;
+        let safe_max_y = (map_bounds.bot_ceiling_y - half_h).max(safe_min_y);
+        let safe_min = Vec3::new(bounds.min.x + margin_x, safe_min_y, bounds.min.z + margin_z);
+        let safe_max = Vec3::new(bounds.max.x - margin_x, safe_max_y, bounds.max.z - margin_z);
+
+        let min_distance = radius * MIN_TARGET_SPACING_MULTIPLIER;
+        let vol_count = map_bounds.bot_spawn_volumes.len();
+        let pt_count = map_bounds.bot_spawn_points.len();
+        let total_sources = vol_count + pt_count;
+        let has_dist_band = configured_dist_min.is_some() || configured_dist_max.is_some();
+
+        if total_sources > 0 {
+            let mut best_pos = clamp_spawn_candidate_to_map(
+                bounds.center(),
+                safe_min,
+                safe_max,
+                radius,
+                half_h,
+                map_bounds,
+            );
+            let mut best_clearance = -1.0_f32;
+
+            for attempt in 0..MAX_SPAWN_ATTEMPTS {
+                let idx = rng.gen_index(total_sources);
+                let base = if idx < vol_count {
+                    map_bounds.bot_spawn_volumes[idx].sample(
+                        rng.next_f32(),
+                        rng.next_f32(),
+                        rng.next_f32(),
+                    )
+                } else {
+                    map_bounds.bot_spawn_points[idx - vol_count]
+                };
+
+                let offset = Vec3::new(
+                    rng.range_f32(cfg.spawn_offset_min.x, cfg.spawn_offset_max.x),
+                    rng.range_f32(cfg.spawn_offset_min.y, cfg.spawn_offset_max.y),
+                    rng.range_f32(cfg.spawn_offset_min.z, cfg.spawn_offset_max.z),
+                );
+                let candidate = clamp_spawn_candidate_to_map(
+                    base + offset,
+                    safe_min,
+                    safe_max,
+                    radius,
+                    half_h,
+                    map_bounds,
+                );
+
+                let in_band = !has_dist_band
+                    || within_distance_band(
+                        candidate,
+                        map_bounds.player_camera_pos,
+                        configured_dist_min,
+                        configured_dist_max,
+                    );
+                let valid_spacing = is_valid_spawn_position(candidate, existing, min_distance);
+
+                if valid_spacing && (in_band || attempt >= MAX_SPAWN_ATTEMPTS / 2) {
+                    return candidate;
+                }
+
+                let clearance = nearest_distance(candidate, existing);
+                if clearance > best_clearance {
+                    best_clearance = clearance;
+                    best_pos = candidate;
+                }
+            }
+
+            if !existing.is_empty() && best_clearance < min_distance * 0.5 {
+                let fallback = sample_position_in_box(existing, radius, safe_min, safe_max, rng);
+                return clamp_spawn_candidate_to_map(
+                    fallback, safe_min, safe_max, radius, half_h, map_bounds,
+                );
+            }
+            return best_pos;
+        }
+
+        // Embedded map without explicit bot spawn entities: sample inside `bot_bounds` honoring
+        // `MinTargetDistance` / `MaxTargetDistance` around the player camera.
+        let y_min = safe_min.y;
+        let y_max = if cfg.floating { safe_max.y } else { safe_min.y };
+        let box_min = Vec3::new(safe_min.x, y_min, safe_min.z);
+        let box_max = Vec3::new(safe_max.x, y_max, safe_max.z);
+
+        if has_dist_band {
+            for _ in 0..(MAX_SPAWN_ATTEMPTS / 2) {
+                let candidate = clamp_spawn_candidate_to_map(
+                    Vec3::new(
+                        rng.range_f32(box_min.x, box_max.x),
+                        rng.range_f32(box_min.y, box_max.y),
+                        rng.range_f32(box_min.z, box_max.z),
+                    ),
+                    box_min,
+                    box_max,
+                    radius,
+                    half_h,
+                    map_bounds,
+                );
+                if is_valid_spawn_position(candidate, existing, min_distance)
+                    && within_distance_band(
+                        candidate,
+                        map_bounds.player_camera_pos,
+                        configured_dist_min,
+                        configured_dist_max,
+                    )
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        let fallback = sample_position_in_box(existing, radius, box_min, box_max, rng);
+        return clamp_spawn_candidate_to_map(
+            fallback, box_min, box_max, radius, half_h, map_bounds,
+        );
+    }
+
+    // Fallback graybox spawn bounds when the scenario has no embedded map.
     let safe_x = (ARENA_WIDTH * 0.5 - radius - 0.6).max(1.0);
     let safe_z_far = -(ARENA_DEPTH * 0.5 - radius - 0.6).max(4.0);
     let safe_z_near = -3.5_f32.max(safe_z_far);
@@ -470,17 +744,13 @@ pub fn sample_spawn_position_for_scenario(
     let offset_span = cfg.spawn_offset_max - cfg.spawn_offset_min;
 
     if !cfg.floating {
-        // Grounded moving targets: rest cleanly on floor (`y = half_h`) at preferred dodge distance.
-        let dist_min = if cfg.dodge.min_distance_cm > 0.0 {
-            (cfg.dodge.min_distance_cm * CM_TO_METERS).clamp(3.5, -safe_z_far)
-        } else {
-            7.0_f32.min(-safe_z_far)
-        };
-        let dist_max = if cfg.dodge.max_distance_cm > 0.0 {
-            (cfg.dodge.max_distance_cm * CM_TO_METERS).clamp(dist_min, -safe_z_far)
-        } else {
-            9.5_f32.clamp(dist_min, -safe_z_far)
-        };
+        // Grounded moving targets: rest cleanly on floor (`y = half_h`) at preferred distance.
+        let dist_min = configured_dist_min
+            .map(|d| d.clamp(3.5, -safe_z_far))
+            .unwrap_or_else(|| 7.0_f32.min(-safe_z_far));
+        let dist_max = configured_dist_max
+            .map(|d| d.clamp(dist_min, -safe_z_far))
+            .unwrap_or_else(|| 9.5_f32.clamp(dist_min, -safe_z_far));
 
         let (x_min, x_max) = if offset_span.x > 0.5 {
             (
@@ -522,17 +792,25 @@ pub fn sample_spawn_position_for_scenario(
         )
     };
 
-    let (z_min, z_max) = if cfg.dodge.enabled {
-        let dist_min = if cfg.dodge.min_distance_cm > 0.0 {
-            (cfg.dodge.min_distance_cm * CM_TO_METERS).clamp(4.0, -safe_z_far)
-        } else {
-            7.5_f32.min(-safe_z_far)
-        };
-        let dist_max = if cfg.dodge.max_distance_cm > 0.0 {
-            (cfg.dodge.max_distance_cm * CM_TO_METERS).clamp(dist_min, -safe_z_far)
-        } else {
-            10.5_f32.clamp(dist_min, -safe_z_far)
-        };
+    let (z_min, z_max) = if cfg.spawn_distance_min_m.is_some() || cfg.spawn_distance_max_m.is_some()
+    {
+        let dist_min = cfg
+            .spawn_distance_min_m
+            .or(cfg.spawn_distance_max_m)
+            .unwrap_or(-TARGET_PLANE_Z)
+            .clamp(3.5, -safe_z_far);
+        let dist_max = cfg
+            .spawn_distance_max_m
+            .unwrap_or(dist_min)
+            .clamp(dist_min, -safe_z_far);
+        ((-dist_max).max(safe_z_far), (-dist_min).min(safe_z_near))
+    } else if cfg.dodge.enabled {
+        let dist_min = configured_dist_min
+            .map(|d| d.clamp(4.0, -safe_z_far))
+            .unwrap_or_else(|| 7.5_f32.min(-safe_z_far));
+        let dist_max = configured_dist_max
+            .map(|d| d.clamp(dist_min, -safe_z_far))
+            .unwrap_or_else(|| 10.5_f32.clamp(dist_min, -safe_z_far));
         ((-dist_max).max(safe_z_far), (-dist_min).min(safe_z_near))
     } else if offset_span.z > 0.5 {
         let base_z = TARGET_PLANE_Z.max(safe_z_far);
@@ -570,6 +848,11 @@ fn spawn_target(
     let dodge_profile = cfg.dodge;
     let dodge_state = init_dodge_state(&dodge_profile, dodge_rng);
 
+    debug_assert_eq!(
+        assets.shape, cfg.hitbox,
+        "target visual mesh must match parsed Target hitbox 1:1"
+    );
+
     commands.spawn((
         Name::new(format!("Target ({})", cfg.name)),
         Target::from_config(cfg),
@@ -578,7 +861,7 @@ fn spawn_target(
         dodge_state,
         InterpolatedTranslation::new(position),
         Mesh3d(assets.mesh.clone()),
-        MeshMaterial3d(assets.material.clone()),
+        MeshMaterial3d(assets.base_material.clone()),
         Transform::from_translation(position),
     ));
 }
@@ -588,19 +871,20 @@ fn spawn_target_batch(
     assets: &TargetAssets,
     rng: &mut TargetRng,
     scenario: &LoadedScenario,
+    map_bounds: &ActiveMapBounds,
     dodge_rng: &mut BotDodgeRng,
 ) {
     let count = scenario.bot_count.max(1);
     let mut placed = Vec::with_capacity(count);
     for _ in 0..count {
-        let pos = sample_spawn_position_for_scenario(scenario, &placed, rng);
+        let pos = sample_spawn_position_for_scenario(scenario, map_bounds, &placed, rng);
         placed.push(pos);
         spawn_target(commands, assets, pos, scenario, dodge_rng);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn setup_targets(
+pub(crate) fn setup_targets(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -609,20 +893,36 @@ fn setup_targets(
     mut run_stats: ResMut<RunStats>,
     mut weapon_state: ResMut<WeaponState>,
     scenario: Res<LoadedScenario>,
+    map_bounds: Res<ActiveMapBounds>,
 ) {
     run_stats.reset_for_scenario(&scenario);
     weapon_state.reset_for_weapon(&scenario.weapon);
 
+    let shape = scenario.target.hitbox;
     let assets = TargetAssets {
-        mesh: build_target_mesh(&mut meshes, scenario.target.hitbox),
-        material: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.92, 0.22, 0.22),
+        shape,
+        mesh: build_target_mesh(&mut meshes, shape),
+        base_material: materials.add(StandardMaterial {
+            base_color: TARGET_BASE_COLOR,
             perceptual_roughness: 0.35,
+            ..default()
+        }),
+        hit_flash_material: materials.add(StandardMaterial {
+            base_color: TARGET_HIT_FLASH_COLOR,
+            emissive: LinearRgba::rgb(1.8, 1.5, 0.35),
+            perceptual_roughness: 0.2,
             ..default()
         }),
     };
 
-    spawn_target_batch(&mut commands, &assets, &mut rng, &scenario, &mut dodge_rng);
+    spawn_target_batch(
+        &mut commands,
+        &assets,
+        &mut rng,
+        &scenario,
+        &map_bounds,
+        &mut dodge_rng,
+    );
     commands.insert_resource(assets);
 }
 
@@ -635,7 +935,7 @@ fn format_score(score: f32) -> String {
 }
 
 fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
-    // Crisp 4x4 px centered white crosshair dot
+    // Crisp 4x4 px centered white crosshair dot (flashes briefly on hit confirmation)
     commands.spawn((
         Name::new("Crosshair Overlay"),
         Pickable::IGNORE,
@@ -651,13 +951,14 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
         },
         children![(
             Name::new("Crosshair Dot"),
+            CrosshairDot,
             Pickable::IGNORE,
             Node {
                 width: Val::Px(4.0),
                 height: Val::Px(4.0),
                 ..default()
             },
-            BackgroundColor(Color::WHITE),
+            BackgroundColor(CROSSHAIR_BASE_COLOR),
         )],
     ));
 
@@ -795,6 +1096,7 @@ fn tick_target_health(
     selector_state: Option<Res<ScenarioSelectorState>>,
     run_stats: Res<RunStats>,
     scenario: Res<LoadedScenario>,
+    map_bounds: Res<ActiveMapBounds>,
     target_assets: Res<TargetAssets>,
     mut rng: ResMut<TargetRng>,
     mut dodge_rng: ResMut<BotDodgeRng>,
@@ -844,7 +1146,7 @@ fn tick_target_health(
 
     for entity in expired {
         commands.entity(entity).despawn();
-        let pos = sample_spawn_position_for_scenario(&scenario, &occupied, &mut rng);
+        let pos = sample_spawn_position_for_scenario(&scenario, &map_bounds, &occupied, &mut rng);
         occupied.push(pos);
         spawn_target(
             &mut commands,
@@ -856,13 +1158,46 @@ fn tick_target_health(
     }
 }
 
-/// Processes hitscan weapon firing for both `SemiAuto` (single click) and `FullyAuto`
-/// (hold-to-fire with `TimeBetweenShots` cadence), magazine reloading, ray-sphere/ray-capsule
-/// hit detection, and scenario scoring (`ScorePerDamage`, `ScorePerHit`, `ScorePerKill`).
+/// Decays active target material and crosshair hit-confirmation flashes.
 ///
-/// Runs `.after(rotate_camera).before(toggle_cursor_lock)` so same-frame mouse
-/// rotation is already reflected on the root camera `Transform` and clicking an
-/// unlocked window or scenario button never fires a stray shot.
+/// Runs `.before(handle_shooting)` so a fresh hit triggered on frame `N` remains visible
+/// for the full render of frame `N` and counts down starting on frame `N + 1`.
+fn tick_hit_feedback(
+    time: Res<Time>,
+    target_assets: Res<TargetAssets>,
+    mut crosshair_flash: ResMut<CrosshairHitFlash>,
+    mut crosshair_dot: Single<&mut BackgroundColor, With<CrosshairDot>>,
+    mut targets: Query<(&mut Target, &mut MeshMaterial3d<StandardMaterial>)>,
+) {
+    let dt = time.delta_secs();
+    if dt <= 0.0 {
+        return;
+    }
+
+    if crosshair_flash.remaining > 0.0 {
+        crosshair_flash.remaining = (crosshair_flash.remaining - dt).max(0.0);
+        if crosshair_flash.remaining <= 0.0 {
+            **crosshair_dot = BackgroundColor(CROSSHAIR_BASE_COLOR);
+        }
+    }
+
+    for (mut target, mut material) in &mut targets {
+        if target.hit_flash_timer > 0.0 {
+            target.hit_flash_timer = (target.hit_flash_timer - dt).max(0.0);
+            if target.hit_flash_timer <= 0.0 {
+                *material = MeshMaterial3d(target_assets.base_material.clone());
+            }
+        }
+    }
+}
+
+/// Processes hitscan weapon firing for both `SemiAuto` (single click) and `FullyAuto`
+/// (hold-to-fire with `TimeBetweenShots` cadence), magazine reloading & kill-refunds,
+/// ray-sphere/ray-capsule hit detection, immediate hit-confirmation flashing, and scoring.
+///
+/// Runs strictly `.after(rotate_camera).before(toggle_cursor_lock)` and reads the root camera's
+/// `Transform` (`translation` and `forward()`) directly so flick-clicks always raycast along
+/// the current frame's exact mouse rotation without 1-frame `GlobalTransform` lag.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_shooting(
     mut commands: Commands,
@@ -872,17 +1207,30 @@ pub(crate) fn handle_shooting(
     selector_state: Option<Res<ScenarioSelectorState>>,
     camera_transform: Single<&Transform, With<Camera3d>>,
     scenario: Res<LoadedScenario>,
+    map_bounds: Res<ActiveMapBounds>,
     mut run_stats: ResMut<RunStats>,
     mut weapon_state: ResMut<WeaponState>,
+    mut crosshair_flash: ResMut<CrosshairHitFlash>,
+    mut crosshair_dot: Single<&mut BackgroundColor, With<CrosshairDot>>,
     mut rng: ResMut<TargetRng>,
     mut dodge_rng: ResMut<BotDodgeRng>,
     target_assets: Res<TargetAssets>,
-    mut targets: Query<(Entity, &Transform, &mut Target), Without<Camera3d>>,
+    mut targets: Query<
+        (
+            Entity,
+            &Transform,
+            &mut Target,
+            &mut MeshMaterial3d<StandardMaterial>,
+        ),
+        Without<Camera3d>,
+    >,
 ) {
     if cursor_options.grab_mode != CursorGrabMode::Locked
         || selector_state.is_some_and(|s| s.open)
         || run_stats.finished
     {
+        // Clear any residual shot cooldown while paused/unlocked so returning to play never drops clicks.
+        weapon_state.shot_cooldown = 0.0;
         return;
     }
 
@@ -901,29 +1249,37 @@ pub(crate) fn handle_shooting(
     let mut shots_to_fire: usize = 0;
     match weapon.category {
         WeaponCategory::SemiAuto => {
-            weapon_state.shot_cooldown = (weapon_state.shot_cooldown - dt).max(0.0);
+            if weapon.time_between_shots > 0.0 {
+                weapon_state.shot_cooldown = (weapon_state.shot_cooldown - dt).max(0.0);
+            } else {
+                weapon_state.shot_cooldown = 0.0;
+            }
+
             if mouse_buttons.just_pressed(MouseButton::Left)
-                && weapon_state.shot_cooldown <= 0.0
                 && !weapon_state.is_reloading()
+                && (weapon.time_between_shots <= 0.0 || weapon_state.shot_cooldown <= 0.0)
             {
                 shots_to_fire = 1;
-                weapon_state.shot_cooldown = weapon.time_between_shots;
+                if weapon.time_between_shots > 0.0 {
+                    weapon_state.shot_cooldown = weapon.time_between_shots;
+                }
             }
         }
         WeaponCategory::FullyAuto => {
+            let cadence = weapon.time_between_shots.max(0.005);
             if mouse_buttons.pressed(MouseButton::Left) && !weapon_state.is_reloading() {
                 if mouse_buttons.just_pressed(MouseButton::Left)
                     && weapon_state.shot_cooldown <= 0.0
                 {
                     shots_to_fire = 1;
-                    weapon_state.shot_cooldown = weapon.time_between_shots;
+                    weapon_state.shot_cooldown = cadence;
                 } else {
                     weapon_state.shot_cooldown -= dt;
                     while weapon_state.shot_cooldown <= 0.0
                         && shots_to_fire < MAX_AUTO_SHOTS_PER_FRAME
                     {
                         shots_to_fire += 1;
-                        weapon_state.shot_cooldown += weapon.time_between_shots;
+                        weapon_state.shot_cooldown += cadence;
                     }
                     if weapon_state.shot_cooldown < 0.0 {
                         weapon_state.shot_cooldown = 0.0;
@@ -942,12 +1298,13 @@ pub(crate) fn handle_shooting(
     let ray = Ray3d::new(camera_transform.translation, camera_transform.forward());
     let mut despawned_this_frame: Vec<Entity> = Vec::new();
     let mut spawned_positions_this_frame: Vec<Vec3> = Vec::new();
+    let uses_magazine = weapon.magazine_max > 0 && weapon.ammo_per_shot > 0;
 
     for _ in 0..shots_to_fire {
         if weapon_state.is_reloading() {
             break;
         }
-        if weapon.magazine_max > 0 {
+        if uses_magazine {
             if weapon_state.ammo == 0 {
                 if weapon.reload_time > 0.0 {
                     weapon_state.reload_timer = weapon.reload_time;
@@ -956,10 +1313,7 @@ pub(crate) fn handle_shooting(
                 }
                 break;
             }
-            weapon_state.ammo -= 1;
-            if weapon_state.ammo == 0 && weapon.reload_time > 0.0 {
-                weapon_state.reload_timer = weapon.reload_time;
-            }
+            weapon_state.ammo = weapon_state.ammo.saturating_sub(weapon.ammo_per_shot);
         }
 
         run_stats.shots_fired += 1;
@@ -968,57 +1322,84 @@ pub(crate) fn handle_shooting(
             ray,
             targets
                 .iter()
-                .filter(|(e, _, _)| !despawned_this_frame.contains(e))
-                .map(|(entity, transform, target)| (entity, transform.translation, target.shape)),
+                .filter(|(e, _, _, _)| !despawned_this_frame.contains(e))
+                .map(|(entity, transform, target, _)| {
+                    (entity, transform.translation, target.shape)
+                }),
         );
 
-        let Some((hit_entity, _distance)) = hit else {
-            continue;
-        };
-
-        run_stats.shots_hit += 1;
-
         let mut killed = false;
-        let mut actual_damage = 0.0_f32;
-        if let Ok((_, _, mut target)) = targets.get_mut(hit_entity) {
-            target.time_since_last_hit = 0.0;
-            if target.invincible {
-                actual_damage = weapon.damage_per_shot;
-            } else {
-                actual_damage = weapon.damage_per_shot.min(target.health.max(0.0));
-                target.health = (target.health - actual_damage).clamp(0.0, target.max_health);
-                if target.health <= 0.0 {
-                    killed = true;
+        if let Some((hit_entity, _distance)) = hit {
+            run_stats.shots_hit += 1;
+
+            // Flash the crosshair dot immediately on any hit.
+            crosshair_flash.remaining = HIT_FLASH_DURATION_SECS;
+            **crosshair_dot = BackgroundColor(CROSSHAIR_HIT_FLASH_COLOR);
+
+            let mut actual_damage = 0.0_f32;
+            if let Ok((_, _, mut target, mut material)) = targets.get_mut(hit_entity) {
+                target.time_since_last_hit = 0.0;
+                if target.invincible {
+                    actual_damage = weapon.damage_per_shot;
+                } else {
+                    actual_damage = weapon.damage_per_shot.min(target.health.max(0.0));
+                    target.health = (target.health - actual_damage).clamp(0.0, target.max_health);
+                    if target.health <= 0.0 {
+                        killed = true;
+                    }
                 }
+
+                // Immediate visual hit confirmation for non-lethal hits (tracking / multi-tap).
+                if !killed {
+                    target.hit_flash_timer = HIT_FLASH_DURATION_SECS;
+                    *material = MeshMaterial3d(target_assets.hit_flash_material.clone());
+                }
+            }
+
+            run_stats.score += scenario.scoring.score_per_damage * actual_damage;
+            run_stats.score += scenario.scoring.score_per_hit;
+
+            if killed {
+                run_stats.score += scenario.scoring.score_per_kill;
+                despawned_this_frame.push(hit_entity);
+
+                if uses_magazine && weapon.ammo_reloaded_on_kill > 0 {
+                    weapon_state.ammo =
+                        (weapon_state.ammo + weapon.ammo_reloaded_on_kill).min(weapon.magazine_max);
+                }
+                if weapon.cancel_reload_on_kill {
+                    weapon_state.reload_timer = 0.0;
+                }
+
+                let mut occupied: Vec<Vec3> = targets
+                    .iter()
+                    .filter(|(e, _, _, _)| !despawned_this_frame.contains(e))
+                    .map(|(_, transform, _, _)| transform.translation)
+                    .collect();
+                occupied.extend_from_slice(&spawned_positions_this_frame);
+
+                commands.entity(hit_entity).despawn();
+
+                let replacement_pos =
+                    sample_spawn_position_for_scenario(&scenario, &map_bounds, &occupied, &mut rng);
+                spawned_positions_this_frame.push(replacement_pos);
+                spawn_target(
+                    &mut commands,
+                    &target_assets,
+                    replacement_pos,
+                    &scenario,
+                    &mut dodge_rng,
+                );
             }
         }
 
-        run_stats.score += scenario.scoring.score_per_damage * actual_damage;
-        run_stats.score += scenario.scoring.score_per_hit;
-
-        if killed {
-            run_stats.score += scenario.scoring.score_per_kill;
-            despawned_this_frame.push(hit_entity);
-
-            let mut occupied: Vec<Vec3> = targets
-                .iter()
-                .filter(|(e, _, _)| !despawned_this_frame.contains(e))
-                .map(|(_, transform, _)| transform.translation)
-                .collect();
-            occupied.extend_from_slice(&spawned_positions_this_frame);
-
-            commands.entity(hit_entity).despawn();
-
-            let replacement_pos =
-                sample_spawn_position_for_scenario(&scenario, &occupied, &mut rng);
-            spawned_positions_this_frame.push(replacement_pos);
-            spawn_target(
-                &mut commands,
-                &target_assets,
-                replacement_pos,
-                &scenario,
-                &mut dodge_rng,
-            );
+        // Only trigger reload after evaluating kill-refunds (critical for `AmmoReloadedOnKill` scenarios).
+        if uses_magazine && weapon_state.ammo == 0 && !(killed && weapon.cancel_reload_on_kill) {
+            if weapon.reload_time > 0.0 {
+                weapon_state.reload_timer = weapon.reload_time;
+            } else {
+                weapon_state.ammo = weapon.magazine_max;
+            }
         }
     }
 }
@@ -1029,9 +1410,12 @@ pub(crate) fn handle_reset(
     keys: Res<ButtonInput<KeyCode>>,
     mut scenario_changed: MessageReader<ScenarioChanged>,
     scenario: Res<LoadedScenario>,
+    map_bounds: Res<ActiveMapBounds>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut run_stats: ResMut<RunStats>,
     mut weapon_state: ResMut<WeaponState>,
+    mut crosshair_flash: ResMut<CrosshairHitFlash>,
+    mut crosshair_dot: Single<&mut BackgroundColor, With<CrosshairDot>>,
     mut rng: ResMut<TargetRng>,
     mut dodge_rng: ResMut<BotDodgeRng>,
     mut target_assets: ResMut<TargetAssets>,
@@ -1044,8 +1428,11 @@ pub(crate) fn handle_reset(
 
     run_stats.reset_for_scenario(&scenario);
     weapon_state.reset_for_weapon(&scenario.weapon);
+    crosshair_flash.remaining = 0.0;
+    **crosshair_dot = BackgroundColor(CROSSHAIR_BASE_COLOR);
 
-    if switched {
+    if switched || target_assets.shape != scenario.target.hitbox {
+        target_assets.shape = scenario.target.hitbox;
         target_assets.mesh = build_target_mesh(&mut meshes, scenario.target.hitbox);
     }
 
@@ -1058,14 +1445,27 @@ pub(crate) fn handle_reset(
         &target_assets,
         &mut rng,
         &scenario,
+        &map_bounds,
         &mut dodge_rng,
     );
+}
+
+#[derive(Default)]
+struct HudDisplayCache {
+    initialized: bool,
+    scenario_name: String,
+    score_bits: u32,
+    shots_fired: u32,
+    shots_hit: u32,
+    time_tenths: u32,
+    finished: bool,
 }
 
 #[allow(clippy::type_complexity)]
 fn update_hud(
     run_stats: Res<RunStats>,
     scenario: Res<LoadedScenario>,
+    mut cache: Local<HudDisplayCache>,
     mut hud_texts: Query<
         (
             &mut Text,
@@ -1083,27 +1483,71 @@ fn update_hud(
     >,
     mut banner_visibility: Single<&mut Visibility, With<FinishedBanner>>,
 ) {
-    if !run_stats.is_changed() && !scenario.is_changed() {
+    if cache.initialized && !run_stats.is_changed() && !scenario.is_changed() {
         return;
     }
 
-    for (mut text, is_scenario, is_score, is_accuracy, is_time) in &mut hud_texts {
-        if is_scenario {
-            text.0 = format!("{} [Tab]", scenario.name);
-        } else if is_score {
-            text.0 = format_score(run_stats.score);
-        } else if is_accuracy {
-            text.0 = format!("Accuracy: {:.1}%", run_stats.accuracy_percent());
-        } else if is_time {
-            text.0 = format!("Time: {:.1}s", run_stats.time_remaining);
+    let score_bits = run_stats.score.to_bits();
+    let time_tenths = (run_stats.time_remaining.max(0.0) * 10.0).round() as u32;
+
+    let scenario_dirty = !cache.initialized || cache.scenario_name != scenario.name;
+    let score_dirty = !cache.initialized || cache.score_bits != score_bits;
+    let accuracy_dirty = !cache.initialized
+        || cache.shots_fired != run_stats.shots_fired
+        || cache.shots_hit != run_stats.shots_hit;
+    let time_dirty = !cache.initialized || cache.time_tenths != time_tenths;
+    let finished_dirty = !cache.initialized || cache.finished != run_stats.finished;
+
+    if !scenario_dirty && !score_dirty && !accuracy_dirty && !time_dirty && !finished_dirty {
+        return;
+    }
+
+    if scenario_dirty || score_dirty || accuracy_dirty || time_dirty {
+        for (mut text, is_scenario, is_score, is_accuracy, is_time) in &mut hud_texts {
+            if is_scenario && scenario_dirty {
+                let next = format!("{} [Tab]", scenario.name);
+                if text.0 != next {
+                    text.0 = next;
+                }
+            } else if is_score && score_dirty {
+                let next = format_score(run_stats.score);
+                if text.0 != next {
+                    text.0 = next;
+                }
+            } else if is_accuracy && accuracy_dirty {
+                let next = format!("Accuracy: {:.1}%", run_stats.accuracy_percent());
+                if text.0 != next {
+                    text.0 = next;
+                }
+            } else if is_time && time_dirty {
+                let next = format!("Time: {:.1}s", (time_tenths as f32) * 0.1);
+                if text.0 != next {
+                    text.0 = next;
+                }
+            }
         }
     }
 
-    **banner_visibility = if run_stats.finished {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
+    if finished_dirty {
+        let next_vis = if run_stats.finished {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if **banner_visibility != next_vis {
+            **banner_visibility = next_vis;
+        }
+    }
+
+    if scenario_dirty {
+        cache.scenario_name.clone_from(&scenario.name);
+    }
+    cache.score_bits = score_bits;
+    cache.shots_fired = run_stats.shots_fired;
+    cache.shots_hit = run_stats.shots_hit;
+    cache.time_tenths = time_tenths;
+    cache.finished = run_stats.finished;
+    cache.initialized = true;
 }
 
 #[cfg(test)]
@@ -1147,12 +1591,8 @@ mod tests {
 
         // Narrow miss just outside sphere radius
         assert!(
-            ray_sphere_intersection(
-                ray,
-                Vec3::new(TEST_RADIUS + 0.01, 1.7, -10.5),
-                TEST_RADIUS
-            )
-            .is_none()
+            ray_sphere_intersection(ray, Vec3::new(TEST_RADIUS + 0.01, 1.7, -10.5), TEST_RADIUS)
+                .is_none()
         );
     }
 
@@ -1165,12 +1605,8 @@ mod tests {
 
         // Just behind the ray origin without enclosing it
         assert!(
-            ray_sphere_intersection(
-                ray,
-                Vec3::new(0.0, 1.7, TEST_RADIUS + 0.05),
-                TEST_RADIUS
-            )
-            .is_none()
+            ray_sphere_intersection(ray, Vec3::new(0.0, 1.7, TEST_RADIUS + 0.05), TEST_RADIUS)
+                .is_none()
         );
     }
 
@@ -1181,10 +1617,10 @@ mod tests {
             radius: TEST_RADIUS,
         };
         let candidates = [
-            (1u32, Vec3::new(0.0, 1.7, 6.0), sphere), // behind camera
+            (1u32, Vec3::new(0.0, 1.7, 6.0), sphere),   // behind camera
             (2u32, Vec3::new(0.0, 1.7, -15.0), sphere), // far hit
-            (3u32, Vec3::new(3.0, 1.7, -4.0), sphere), // off-axis miss
-            (4u32, Vec3::new(0.0, 1.7, -8.0), sphere), // closest hit
+            (3u32, Vec3::new(3.0, 1.7, -4.0), sphere),  // off-axis miss
+            (4u32, Vec3::new(0.0, 1.7, -8.0), sphere),  // closest hit
             (5u32, Vec3::new(0.0, 1.7, -10.5), sphere), // middle hit
         ];
 
@@ -1201,6 +1637,7 @@ mod tests {
     #[test]
     fn non_overlapping_target_spawn_placement() {
         let scenario = LoadedScenario::default_fallback();
+        let graybox = ActiveMapBounds::default_graybox();
         let target_count = scenario.bot_count;
         let radius = scenario.target.hitbox.radius();
         let min_distance = radius * MIN_TARGET_SPACING_MULTIPLIER;
@@ -1211,7 +1648,8 @@ mod tests {
 
             // Initial target spawn batch
             for _ in 0..target_count {
-                let pos = sample_spawn_position_for_scenario(&scenario, &active, &mut rng);
+                let pos =
+                    sample_spawn_position_for_scenario(&scenario, &graybox, &active, &mut rng);
                 assert!((SPAWN_X_MIN..=SPAWN_X_MAX).contains(&pos.x));
                 assert!((SPAWN_Y_MIN..=SPAWN_Y_MAX).contains(&pos.y));
                 assert!((pos.z - TARGET_PLANE_Z).abs() < 1e-6);
@@ -1229,7 +1667,8 @@ mod tests {
             // Simulate 40 sequential kills and replacement spawns
             for kill_idx in 0..40 {
                 let victim = kill_idx % target_count;
-                let replacement = sample_spawn_position_for_scenario(&scenario, &active, &mut rng);
+                let replacement =
+                    sample_spawn_position_for_scenario(&scenario, &graybox, &active, &mut rng);
                 assert!((SPAWN_X_MIN..=SPAWN_X_MAX).contains(&replacement.x));
                 assert!((SPAWN_Y_MIN..=SPAWN_Y_MAX).contains(&replacement.y));
                 assert!((replacement.z - TARGET_PLANE_Z).abs() < 1e-6);

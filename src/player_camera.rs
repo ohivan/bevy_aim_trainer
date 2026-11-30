@@ -2,13 +2,14 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
+use bevy::render::view::{DebandDither, Msaa, Tonemapping};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::scenario_selector::ScenarioSelectorState;
 
 const CM_PER_INCH: f32 = 2.54;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
-const CAMERA_EYE_HEIGHT: f32 = 1.7;
+pub(crate) const CAMERA_EYE_HEIGHT: f32 = 1.7;
 
 /// Vertical FOV in degrees matching KovaaK's default 103° Overwatch horizontal FOV on 16:9.
 const DEFAULT_VERTICAL_FOV_DEGREES: f32 = 70.53;
@@ -90,11 +91,28 @@ impl CameraLook {
     }
 }
 
-fn spawn_player_camera(mut commands: Commands) {
+/// Positions and orients the player camera at a resolved map spawn point and look direction.
+pub fn apply_camera_spawn(
+    transform: &mut Transform,
+    look: &mut CameraLook,
+    position: Vec3,
+    initial_look: CameraLook,
+) {
+    look.yaw = initial_look.yaw.rem_euclid(TAU);
+    look.pitch = initial_look.pitch.clamp(-MAX_PITCH, MAX_PITCH);
+    transform.translation = position;
+    transform.rotation = look.rotation();
+}
+
+pub(crate) fn spawn_player_camera(mut commands: Commands) {
     let initial_look = CameraLook::default();
     commands.spawn((
         Name::new("Player Camera"),
         Camera3d::default(),
+        // Disable 4x MSAA, 3D-LUT tonemapping, and dithering for minimal GPU frame time.
+        Msaa::Off,
+        Tonemapping::None,
+        DebandDither::Disabled,
         Projection::from(PerspectiveProjection {
             fov: DEFAULT_VERTICAL_FOV_DEGREES.to_radians(),
             ..default()

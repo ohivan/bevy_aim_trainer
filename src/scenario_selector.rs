@@ -5,7 +5,12 @@ use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
-use crate::sce_parser::{DEFAULT_SCENARIOS_DIR, LoadedScenario, load_scenarios_from_dir};
+use crate::map_loader::{
+    ActiveMapBounds, reload_map_on_scenario_change, setup_map_for_initial_scenario,
+};
+use crate::sce_parser::{
+    DEFAULT_SCENARIOS_DIR, HitboxShape, LoadedScenario, load_scenarios_from_dir,
+};
 use crate::scenario_runtime::{handle_reset, handle_shooting};
 
 const NORMAL_BTN_COLOR: Color = Color::srgba(0.11, 0.14, 0.20, 0.92);
@@ -34,12 +39,21 @@ impl Plugin for ScenarioSelectorPlugin {
         .init_resource::<ScenarioSelectorState>()
         .add_message::<ScenarioChanged>()
         .add_message::<MouseWheel>()
-        .add_systems(Startup, setup_scenario_selector_ui)
+        .add_systems(
+            Startup,
+            setup_scenario_selector_ui.after(setup_map_for_initial_scenario),
+        )
         .add_systems(
             Update,
             (toggle_scenario_selector, scroll_scenario_list)
                 .chain()
                 .after(handle_shooting)
+                .before(handle_reset),
+        )
+        .add_systems(
+            Update,
+            update_scenario_debug_readout
+                .after(reload_map_on_scenario_change)
                 .before(handle_reset),
         )
         .add_observer(on_scenario_button_enter)
@@ -78,6 +92,9 @@ pub struct ScenarioSelectorState {
 struct ScenarioOverlayRoot;
 
 #[derive(Component)]
+pub(crate) struct ScenarioDebugReadoutText;
+
+#[derive(Component)]
 struct ScenarioScrollList;
 
 #[derive(Component, Clone, Copy)]
@@ -85,7 +102,84 @@ struct ScenarioListButton {
     index: usize,
 }
 
-fn setup_scenario_selector_ui(mut commands: Commands, catalog: Res<ScenarioCatalog>) {
+fn format_compact_f32(value: f32) -> String {
+    if (value - value.round()).abs() < 1e-3 {
+        format!("{:.0}", value.round())
+    } else if (value * 100.0 - (value * 100.0).round()).abs() < 1e-2 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.4}")
+    }
+}
+
+/// Formats the active scenario's parsed stats (`Radius (cm)`, `Spawn Distance (m)`, `MaxHealth`,
+/// `Damage`, `FireMode`) for the `Tab` scenario overlay debug readout bar.
+pub fn format_scenario_debug_readout(
+    scenario: &LoadedScenario,
+    map_bounds: Option<&ActiveMapBounds>,
+) -> String {
+    let radius_str = match scenario.target.hitbox {
+        HitboxShape::Sphere { radius } => format!(
+            "{}cm ({radius:.2}m Sphere)",
+            format_compact_f32(radius * 100.0)
+        ),
+        HitboxShape::Capsule {
+            radius,
+            half_length,
+        } => format!(
+            "{}cm ({radius:.2}m Capsule H:{}cm)",
+            format_compact_f32(radius * 100.0),
+            format_compact_f32((radius + half_length) * 200.0)
+        ),
+    };
+
+    let spawn_dist_str = if let Some(bounds) = map_bounds {
+        if (bounds.spawn_distance_max_m - bounds.spawn_distance_min_m).abs() > 0.5 {
+            format!(
+                "{:.1}-{:.1}m",
+                bounds.spawn_distance_min_m, bounds.spawn_distance_max_m
+            )
+        } else {
+            format!("{:.1}m", bounds.spawn_distance_avg_m)
+        }
+    } else {
+        let fallback = ActiveMapBounds::default_graybox();
+        format!("{:.1}m", fallback.spawn_distance_avg_m)
+    };
+
+    let health_str = if scenario.target.invincible {
+        format!(
+            "{} (Invincible)",
+            format_compact_f32(scenario.target.max_health)
+        )
+    } else {
+        format_compact_f32(scenario.target.max_health)
+    };
+
+    let damage_str = format_compact_f32(scenario.weapon.damage_per_shot);
+
+    let fire_mode_str = if scenario.weapon.time_between_shots > 0.0 {
+        format!(
+            "{} ({:.3}s)",
+            scenario.weapon.category.label(),
+            scenario.weapon.time_between_shots
+        )
+    } else {
+        scenario.weapon.category.label().to_string()
+    };
+
+    format!(
+        "Active: {}  |  Radius: {}  |  Spawn Distance: {}  |  MaxHealth: {}  |  Damage: {}  |  FireMode: {}",
+        scenario.name, radius_str, spawn_dist_str, health_str, damage_str, fire_mode_str
+    )
+}
+
+fn setup_scenario_selector_ui(
+    mut commands: Commands,
+    catalog: Res<ScenarioCatalog>,
+    active_scenario: Res<LoadedScenario>,
+    map_bounds: Option<Res<ActiveMapBounds>>,
+) {
     let scenario_count = catalog.scenarios.len();
     let active_index = catalog.active_index;
 
@@ -114,11 +208,11 @@ fn setup_scenario_selector_ui(mut commands: Commands, catalog: Res<ScenarioCatal
         .spawn((
             Name::new("Scenario Selector Modal"),
             Node {
-                width: Val::Px(720.0),
-                max_width: Val::Percent(92.0),
+                width: Val::Px(900.0),
+                max_width: Val::Percent(94.0),
                 height: Val::Percent(78.0),
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(14.0),
+                row_gap: Val::Px(12.0),
                 padding: UiRect::all(Val::Px(20.0)),
                 border: UiRect::all(Val::Px(1.5)),
                 border_radius: BorderRadius::all(Val::Px(12.0)),
@@ -162,6 +256,36 @@ fn setup_scenario_selector_ui(mut commands: Commands, catalog: Res<ScenarioCatal
                     TextColor(Color::srgb(0.62, 0.74, 0.88)),
                 ),
             ],
+        ))
+        .id();
+
+    let debug_readout = commands
+        .spawn((
+            Name::new("Active Scenario Debug Readout"),
+            Pickable::IGNORE,
+            Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.09, 0.14, 0.21, 0.94)),
+            BorderColor::all(Color::srgba(0.26, 0.46, 0.66, 0.55)),
+            children![(
+                Name::new("Active Scenario Debug Readout Text"),
+                ScenarioDebugReadoutText,
+                Pickable::IGNORE,
+                Text::new(format_scenario_debug_readout(
+                    &active_scenario,
+                    map_bounds.as_deref()
+                )),
+                TextFont {
+                    font_size: FontSize::Px(14.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.76, 0.90, 1.0)),
+            )],
         ))
         .id();
 
@@ -247,8 +371,21 @@ fn setup_scenario_selector_ui(mut commands: Commands, catalog: Res<ScenarioCatal
     commands.entity(list_container).add_children(&row_entities);
     commands
         .entity(modal)
-        .add_children(&[header, list_container]);
+        .add_children(&[header, debug_readout, list_container]);
     commands.entity(overlay_root).add_child(modal);
+}
+
+fn update_scenario_debug_readout(
+    active_scenario: Res<LoadedScenario>,
+    map_bounds: Option<Res<ActiveMapBounds>>,
+    mut readout_text: Single<&mut Text, With<ScenarioDebugReadoutText>>,
+) {
+    let bounds_changed = map_bounds.as_ref().is_some_and(|m| m.is_changed());
+    if !active_scenario.is_changed() && !bounds_changed {
+        return;
+    }
+
+    readout_text.0 = format_scenario_debug_readout(&active_scenario, map_bounds.as_deref());
 }
 
 fn set_overlay_open(
