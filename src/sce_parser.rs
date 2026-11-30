@@ -25,6 +25,7 @@ pub enum WeaponCategory {
 }
 
 impl WeaponCategory {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::SemiAuto => "SemiAuto",
@@ -1067,6 +1068,7 @@ pub fn load_scenario_from_file(path: impl AsRef<Path>) -> Result<LoadedScenario,
 ///
 /// Missing directories or malformed `.sce` files log warnings and are skipped gracefully
 /// without panicking.
+#[allow(dead_code)]
 pub fn load_scenarios_from_dir(dir: impl AsRef<Path>) -> Vec<LoadedScenario> {
     let dir_path = dir.as_ref().to_path_buf();
     let Ok(entries) = fs::read_dir(&dir_path) else {

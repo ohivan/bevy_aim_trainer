@@ -1,22 +1,30 @@
+mod benchmark_ui;
+mod benchmarks;
 mod bot_movement;
 mod fps_counter;
 mod map_loader;
 mod player_camera;
 mod sce_parser;
 mod scenario_runtime;
-mod scenario_selector;
+mod score_db;
+mod steam_workshop;
+mod themes;
 
 use std::num::NonZero;
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, MonitorSelection, PresentMode, WindowMode};
 
+use benchmark_ui::BenchmarkUiPlugin;
+use benchmarks::BenchmarksPlugin;
 use bot_movement::BotMovementPlugin;
 use fps_counter::FpsCounterPlugin;
 use map_loader::MapLoaderPlugin;
 use player_camera::PlayerCameraPlugin;
 use scenario_runtime::ScenarioRuntimePlugin;
-use scenario_selector::ScenarioSelectorPlugin;
+use score_db::ScoreDbPlugin;
+use steam_workshop::SteamWorkshopPlugin;
+use themes::ThemePlugin;
 
 pub(crate) const ARENA_WIDTH: f32 = 24.0;
 pub(crate) const ARENA_DEPTH: f32 = 24.0;
@@ -42,10 +50,14 @@ fn main() {
             }),
             PlayerCameraPlugin,
             BotMovementPlugin,
-            ScenarioSelectorPlugin,
+            ThemePlugin::default(),
             MapLoaderPlugin,
             ScenarioRuntimePlugin,
+            SteamWorkshopPlugin::live(),
             FpsCounterPlugin,
+            BenchmarksPlugin::default(),
+            ScoreDbPlugin::default(),
+            BenchmarkUiPlugin,
         ))
         .add_systems(Startup, setup_scene)
         .run();
@@ -91,13 +103,14 @@ mod tests {
     use crate::sce_parser::{
         DEFAULT_SCENARIOS_DIR, HitboxShape, LoadedScenario, WeaponCategory, load_scenario_from_file,
     };
+    use crate::benchmark_ui::{BenchmarkUiState, SteamStatusPillText, ThemeSelectorText};
+    use crate::themes::{KovaakTheme, SkyDome, ThemeRegistry, ThemeVec3};
     use crate::scenario_runtime::{
         AccuracyHudText, CROSSHAIR_BASE_COLOR, CROSSHAIR_HIT_FLASH_COLOR, CrosshairDot, RunStats,
-        ScenarioHudText, ScoreHudText, Target, TargetAssets, TimeHudText, WeaponState,
+        ScenarioChanged, ScenarioHudText, ScoreHudText, Target, TargetAssets, TimeHudText,
+        WeaponState,
     };
-    use crate::scenario_selector::{
-        ScenarioChanged, ScenarioDebugReadoutText, ScenarioSelectorState,
-    };
+    use crate::steam_workshop::{ScenarioDownloadReady, SteamWorkshopState};
 
     fn build_headless_game_app() -> App {
         let mut app = App::new();
@@ -105,10 +118,14 @@ mod tests {
             MinimalPlugins,
             PlayerCameraPlugin,
             BotMovementPlugin,
-            ScenarioSelectorPlugin,
+            ThemePlugin::default(),
             MapLoaderPlugin,
             ScenarioRuntimePlugin,
+            SteamWorkshopPlugin::offline(),
             FpsCounterPlugin,
+            BenchmarksPlugin::default(),
+            ScoreDbPlugin::in_memory(),
+            BenchmarkUiPlugin,
         ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
             1.0 / 60.0,
@@ -189,25 +206,15 @@ mod tests {
                 .query::<(&Target, &UeCharacterMovement, &InterpolatedTranslation)>();
         assert_eq!(target_query.iter(app.world()).count(), expected_bots);
 
-        // Verify Tab scenario overlay debug readout displays active scenario's parsed stats.
-        let readout = app
-            .world_mut()
-            .query_filtered::<&Text, With<ScenarioDebugReadoutText>>()
-            .single(app.world())
-            .expect("expected active scenario debug readout text");
-        assert!(readout.0.contains("Radius:"));
-        assert!(readout.0.contains("cm"));
-        assert!(readout.0.contains("Spawn Distance:"));
-        assert!(readout.0.contains("MaxHealth:"));
-        assert!(readout.0.contains("Damage:"));
-        assert!(readout.0.contains("FireMode:"));
+        // Verify offline SteamWorkshopState in headless test runs.
+        assert!(!app.world().resource::<SteamWorkshopState>().is_connected());
 
-        // Toggle scenario selector overlay open with Tab and verify cursor unlocks cleanly.
+        // Toggle Benchmark UI overlay open with Tab and verify cursor unlocks cleanly.
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::Tab);
         app.update();
-        assert!(app.world().resource::<ScenarioSelectorState>().open);
+        assert!(app.world().resource::<BenchmarkUiState>().open);
         let cursor = app
             .world_mut()
             .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
@@ -216,7 +223,7 @@ mod tests {
         assert_eq!(cursor.grab_mode, CursorGrabMode::None);
         assert!(cursor.visible);
 
-        // Toggle scenario selector closed with Tab and verify cursor re-locks.
+        // Toggle Benchmark UI closed with Tab and verify cursor re-locks.
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.clear_just_pressed(KeyCode::Tab);
@@ -224,7 +231,7 @@ mod tests {
             keys.press(KeyCode::Tab);
         }
         app.update();
-        assert!(!app.world().resource::<ScenarioSelectorState>().open);
+        assert!(!app.world().resource::<BenchmarkUiState>().open);
         let cursor = app
             .world_mut()
             .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
@@ -432,22 +439,6 @@ mod tests {
             );
         }
 
-        // Tab debug readout shows exact Radius (150cm) and real Spawn Distance in meters.
-        let readout = app
-            .world_mut()
-            .query_filtered::<&Text, With<ScenarioDebugReadoutText>>()
-            .single(app.world())
-            .expect("debug readout");
-        assert!(
-            readout.0.contains("150cm"),
-            "expected 150cm in readout: {}",
-            readout.0
-        );
-        assert!(
-            readout.0.contains("Spawn Distance:"),
-            "expected Spawn Distance in readout: {}",
-            readout.0
-        );
     }
 
     #[test]
@@ -661,17 +652,6 @@ mod tests {
         *app.world_mut().resource_mut::<LoadedScenario>() = scenario;
         app.world_mut().write_message(ScenarioChanged);
         app.update();
-
-        // Confirm debug readout updated to the newly active scenario.
-        let readout = app
-            .world_mut()
-            .query_filtered::<&Text, With<ScenarioDebugReadoutText>>()
-            .single(app.world())
-            .expect("debug readout text");
-        assert!(readout.0.contains("Three Tap Test"));
-        assert!(readout.0.contains("MaxHealth: 75"));
-        assert!(readout.0.contains("Damage: 25"));
-        assert!(readout.0.contains("FireMode: SemiAuto"));
 
         // Place target on crosshair ray
         {
@@ -893,5 +873,331 @@ mod tests {
             app.world().resource::<RunStats>().score.abs() < 1e-5,
             "expired reflex target must not award kill score"
         );
+    }
+
+    #[test]
+    fn completing_a_run_auto_saves_to_score_db_and_updates_pb_cache() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // Confirm BenchmarkRegistry and ScoreDb resources initialized cleanly without panicking.
+        assert!(app.world().contains_resource::<crate::benchmarks::BenchmarkRegistry>());
+        let active_name = app.world().resource::<LoadedScenario>().name.clone();
+        assert_eq!(
+            app.world()
+                .resource::<crate::score_db::ScoreDb>()
+                .personal_best(&active_name),
+            None
+        );
+
+        // Simulate a run nearing completion with a recorded score and shots.
+        {
+            let mut stats = app.world_mut().resource_mut::<RunStats>();
+            stats.score = 420.0;
+            stats.shots_fired = 10;
+            stats.shots_hit = 8;
+            stats.time_remaining = 0.005;
+            stats.finished = false;
+        }
+
+        // Next frame ticks the timer to 0.0, emits RunCompleted, and ScoreDbPlugin saves it.
+        app.update();
+        assert!(app.world().resource::<RunStats>().finished);
+
+        let db = app.world().resource::<crate::score_db::ScoreDb>();
+        assert_eq!(db.personal_best(&active_name), Some(420.0));
+        assert_eq!(db.total_run_count().unwrap(), 1);
+        let outcome = db.last_outcome().expect("expected recorded run outcome");
+        assert!(outcome.is_new_pb);
+        assert_eq!(outcome.previous_pb, None);
+    }
+
+    #[test]
+    fn benchmark_ui_toggles_with_tab_and_b_and_auto_launches_downloaded_scenario() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // Verify top HUD bar displays `[Tab] Benchmarks` and no standalone Scenarios hint.
+        let hud_texts: Vec<String> = app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .map(|t| t.0.clone())
+            .collect();
+        assert!(
+            hud_texts.iter().any(|t| t == "[Tab] Benchmarks"),
+            "expected top HUD bar to display `[Tab] Benchmarks`"
+        );
+        assert!(
+            !hud_texts.iter().any(|t| t.contains("[Tab] Scenarios")),
+            "standalone Scenarios hint must be removed"
+        );
+
+        // Open Benchmark UI with Tab -> cursor unlocks, BenchmarkUiState.open is true,
+        // and header pill reports `Steam: Offline` in headless tests.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Tab);
+        app.update();
+        assert!(app.world().resource::<BenchmarkUiState>().open);
+        let cursor = app
+            .world_mut()
+            .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window cursor");
+        assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+        assert!(cursor.visible);
+
+        let steam_pill = app
+            .world_mut()
+            .query_filtered::<&Text, With<SteamStatusPillText>>()
+            .single(app.world())
+            .expect("expected Steam status pill in benchmark header");
+        assert_eq!(steam_pill.0, "Steam: Offline");
+
+        // Close Benchmark UI with KeyB alias -> cursor re-locks.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Tab);
+            keys.release(KeyCode::Tab);
+            keys.press(KeyCode::KeyB);
+        }
+        app.update();
+        assert!(!app.world().resource::<BenchmarkUiState>().open);
+        let cursor = app
+            .world_mut()
+            .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window cursor");
+        assert_eq!(cursor.grab_mode, CursorGrabMode::Locked);
+        assert!(!cursor.visible);
+
+        // Re-open with KeyB alias and verify completed Workshop download auto-launches.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::KeyB);
+            keys.release(KeyCode::KeyB);
+            keys.press(KeyCode::KeyB);
+        }
+        app.update();
+        assert!(app.world().resource::<BenchmarkUiState>().open);
+
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::KeyB);
+            keys.release(KeyCode::KeyB);
+        }
+
+        let target_sce = PathBuf::from(DEFAULT_SCENARIOS_DIR).join("ww4t Voltaic.sce");
+        app.world_mut().write_message(ScenarioDownloadReady {
+            scenario_name: "ww4t Voltaic".to_string(),
+            path: target_sce,
+            auto_launch: true,
+        });
+        app.update();
+
+        assert!(
+            !app.world().resource::<BenchmarkUiState>().open,
+            "auto-launch should close the benchmark overlay"
+        );
+        assert_eq!(
+            app.world().resource::<LoadedScenario>().name,
+            "ww4t Voltaic"
+        );
+        let cursor = app
+            .world_mut()
+            .query_filtered::<&CursorOptions, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window cursor");
+        assert_eq!(cursor.grab_mode, CursorGrabMode::Locked);
+        assert!(!cursor.visible);
+    }
+
+    #[test]
+    fn themes_apply_clover_alternate_look_at_glow_hit_override_and_f2_cycling() {
+        let mut app = build_headless_game_app();
+        app.update();
+
+        // Default theme from themes/ is clover-alternate with black target overrides & sky dome visible.
+        assert_eq!(
+            app.world().resource::<ThemeRegistry>().active_theme().theme_name,
+            "clover-alternate"
+        );
+        let sky_vis = *app
+            .world_mut()
+            .query_filtered::<&Visibility, With<SkyDome>>()
+            .single(app.world())
+            .expect("SkyDome");
+        assert_eq!(sky_vis, Visibility::Visible);
+
+        {
+            let base_mat_handle = app.world().resource::<TargetAssets>().base_material.clone();
+            let base_mat = app
+                .world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&base_mat_handle)
+                .expect("target base material");
+            let srgba = base_mat.base_color.to_srgba();
+            assert!(
+                srgba.red < 0.01 && srgba.green < 0.01 && srgba.blue < 0.01,
+                "clover-alternate should override targets to black, got {srgba:?}"
+            );
+        }
+
+        // Open Benchmark overlay and confirm ThemeSelectorText displays clover-alternate.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Tab);
+        app.update();
+        let selector_text = app
+            .world_mut()
+            .query_filtered::<&Text, With<ThemeSelectorText>>()
+            .single(app.world())
+            .expect("expected ThemeSelectorText in benchmark top bar")
+            .0
+            .clone();
+        assert!(
+            selector_text.contains("clover-alternate"),
+            "unexpected theme selector label: {selector_text}"
+        );
+
+        // Close overlay and test F2 cycling + look-at HDR glow & hit color override.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Tab);
+            keys.release(KeyCode::Tab);
+            keys.press(KeyCode::Tab);
+        }
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Tab);
+            keys.release(KeyCode::Tab);
+        }
+        assert!(!app.world().resource::<BenchmarkUiState>().open);
+
+        let mut glow_theme = KovaakTheme::clover_alternate_builtin();
+        glow_theme.theme_name = "hover-glow-test".to_string();
+        glow_theme.override_enemy_body_color = true;
+        glow_theme.override_enemy_head_color = true;
+        glow_theme.enemy_body_color = ThemeVec3::new(0.1, 0.2, 0.9);
+        glow_theme.enemy_head_color = ThemeVec3::new(0.1, 0.2, 0.9);
+        glow_theme.change_enemy_color_on_look_at = true;
+        glow_theme.enemy_body_color_on_look_at = ThemeVec3::new(1.0, 0.8, 0.0);
+        glow_theme.enemy_head_color_on_look_at = ThemeVec3::new(1.0, 0.8, 0.0);
+        glow_theme.enemy_glow_up_body_on_look_at = 1000.0;
+        glow_theme.enemy_glow_up_head_on_look_at = 1000.0;
+        glow_theme.change_enemy_color_on_hit = true;
+        glow_theme.enemy_body_color_on_hit = ThemeVec3::new(0.0, 1.0, 0.2);
+        glow_theme.enemy_head_color_on_hit = ThemeVec3::new(0.0, 1.0, 0.2);
+        glow_theme.enemy_glow_up_body_on_hit = 4.0;
+        glow_theme.enemy_glow_up_head_on_hit = 4.0;
+
+        *app.world_mut().resource_mut::<ThemeRegistry>() =
+            ThemeRegistry::from_themes(vec![KovaakTheme::clover_alternate_builtin(), glow_theme]);
+        app.update();
+
+        // Press F2 to switch to hover-glow-test.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::Tab);
+            keys.release(KeyCode::Tab);
+            keys.press(KeyCode::F2);
+        }
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F2);
+            keys.release(KeyCode::F2);
+        }
+        assert_eq!(
+            app.world().resource::<ThemeRegistry>().active_theme().theme_name,
+            "hover-glow-test"
+        );
+
+        // Configure single multi-tap target directly in front of camera crosshair.
+        let mut scenario = LoadedScenario::default_fallback();
+        scenario.bot_count = 1;
+        scenario.weapon.category = WeaponCategory::SemiAuto;
+        scenario.weapon.time_between_shots = 0.0;
+        scenario.weapon.damage_per_shot = 25.0;
+        scenario.target.max_health = 100.0;
+        scenario.target.floating = true;
+        *app.world_mut().resource_mut::<LoadedScenario>() = scenario;
+        app.world_mut().write_message(ScenarioChanged);
+        app.update();
+
+        {
+            let pos = Vec3::new(0.0, 1.7, -8.0);
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(&mut Transform, &mut InterpolatedTranslation), With<Target>>();
+            for (mut tf, mut interp) in q.iter_mut(app.world_mut()) {
+                tf.translation = pos;
+                *interp = InterpolatedTranslation::new(pos);
+            }
+        }
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear_just_pressed(KeyCode::F2);
+            keys.release(KeyCode::F2);
+        }
+        app.update();
+
+        // Crosshair intersects target -> material switches to look_at_material with HDR emissive boost.
+        {
+            let look_at_handle = app
+                .world()
+                .resource::<TargetAssets>()
+                .look_at_material
+                .clone();
+            let target_mat = app
+                .world_mut()
+                .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Target>>()
+                .single(app.world())
+                .expect("hovered target");
+            assert_eq!(target_mat.0, look_at_handle);
+
+            let mat = app
+                .world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&look_at_handle)
+                .expect("look-at StandardMaterial");
+            assert!(
+                mat.emissive.red > 5.0,
+                "expected HDR emissive boost on look-at, got {:?}",
+                mat.emissive
+            );
+        }
+
+        // Fire non-lethal shot -> switches to hit_flash_material tinted by enemyHeadColorOnHit (green).
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        {
+            let hit_handle = app
+                .world()
+                .resource::<TargetAssets>()
+                .hit_flash_material
+                .clone();
+            let target_mat = app
+                .world_mut()
+                .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Target>>()
+                .single(app.world())
+                .expect("hit target");
+            assert_eq!(target_mat.0, hit_handle);
+
+            let mat = app
+                .world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&hit_handle)
+                .expect("hit StandardMaterial");
+            let srgba = mat.base_color.to_srgba();
+            assert!(
+                srgba.green > 0.9 && srgba.red < 0.1,
+                "expected green hit override color, got {srgba:?}"
+            );
+        }
     }
 }

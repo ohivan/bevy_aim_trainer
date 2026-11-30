@@ -1,0 +1,96 @@
+{
+	"themeName": "grid-arena",
+	"wallMaterial": "GRID",
+	"wallRoughness": 0.75,
+	"wallMetallic": 0.0,
+	"wallFullBright": 0.35,
+	"wallTint": {
+		"x": 0.72,
+		"y": 0.78,
+		"z": 0.88
+	},
+	"wallTextureScale": 1.5,
+	"floorMaterial": "CHECKER",
+	"floorRoughness": 0.70,
+	"floorMetallic": 0.0,
+	"floorFullBright": 0.30,
+	"floorTint": {
+		"x": 0.56,
+		"y": 0.62,
+		"z": 0.72
+	},
+	"floorTextureScale": 1.0,
+	"ceilingMaterial": "SOLID",
+	"ceilingRoughness": 0.90,
+	"ceilingMetallic": 0.0,
+	"ceilingFullBright": 0.35,
+	"ceilingTint": {
+		"x": 0.80,
+		"y": 0.84,
+		"z": 0.90
+	},
+	"ceilingTextureScale": 1.0,
+	"rampMaterial": "GRID",
+	"rampRoughness": 0.75,
+	"rampMetallic": 0.0,
+	"rampFullBright": 0.35,
+	"rampTint": {
+		"x": 0.66,
+		"y": 0.72,
+		"z": 0.82
+	},
+	"rampTextureScale": 1.5,
+	"overrideEnemyHeadColor": true,
+	"overrideEnemyBodyColor": true,
+	"enemyColorRoughness": 0.30,
+	"enemyColorMetallic": 0.10,
+	"enemyColorFullBright": 0.25,
+	"enemyHeadColor": {
+		"x": 0.92,
+		"y": 0.18,
+		"z": 0.24
+	},
+	"enemyHeadColorOnHit": {
+		"x": 1.0,
+		"y": 0.95,
+		"z": 0.35
+	},
+	"enemyHeadColorOnLookAt": {
+		"x": 1.0,
+		"y": 0.55,
+		"z": 0.10
+	},
+	"enemyBodyColor": {
+		"x": 0.92,
+		"y": 0.18,
+		"z": 0.24
+	},
+	"enemyBodyColorOnHit": {
+		"x": 1.0,
+		"y": 0.95,
+		"z": 0.35
+	},
+	"enemyBodyColorOnLookAt": {
+		"x": 1.0,
+		"y": 0.55,
+		"z": 0.10
+	},
+	"changeEnemyColorOnHit": true,
+	"changeEnemyColorOnLookAt": true,
+	"enemyGlowUpHead": 1.0,
+	"enemyGlowUpBody": 1.0,
+	"enemyGlowUpHeadOnHit": 2.5,
+	"enemyGlowUpBodyOnHit": 2.5,
+	"enemyGlowUpHeadOnLookAt": 3.0,
+	"enemyGlowUpBodyOnLookAt": 3.0,
+	"skyPresetId": 0,
+	"cloudCoverId": 2,
+	"solidSkyColor": false,
+	"sunVisible": true,
+	"skyColor": {
+		"r": 255,
+		"g": 255,
+		"b": 255,
+		"a": 255
+	}
+}

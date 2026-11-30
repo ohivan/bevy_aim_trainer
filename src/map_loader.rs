@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 
 use crate::bot_movement::CM_TO_METERS;
@@ -10,7 +10,10 @@ use crate::player_camera::{
 };
 use crate::sce_parser::LoadedScenario;
 use crate::scenario_runtime::{TARGET_PLANE_Z, handle_reset, handle_shooting, setup_targets};
-use crate::scenario_selector::ScenarioChanged;
+use crate::scenario_runtime::ScenarioChanged;
+use crate::themes::{
+    ActiveThemeMaterials, CeilingSurface, FloorSurface, RampSurface, WallSurface,
+};
 use crate::{ARENA_DEPTH, ARENA_WIDTH, WALL_HEIGHT};
 
 const FALLBACK_WALL_THICKNESS: f32 = 0.5;
@@ -1992,6 +1995,87 @@ pub fn resolve_active_map_bounds(scenario: &LoadedScenario) -> ActiveMapBounds {
 // Bevy Mesh Construction & Scene Spawning
 // ============================================================================
 
+const WORLD_UV_TILES_PER_METER: f32 = 0.25;
+
+fn planar_world_uv(p: Vec3, n: Vec3) -> [f32; 2] {
+    if n.y.abs() > 0.65 {
+        [p.x * WORLD_UV_TILES_PER_METER, p.z * WORLD_UV_TILES_PER_METER]
+    } else if n.x.abs() > n.z.abs() {
+        [p.z * WORLD_UV_TILES_PER_METER, p.y * WORLD_UV_TILES_PER_METER]
+    } else {
+        [p.x * WORLD_UV_TILES_PER_METER, p.y * WORLD_UV_TILES_PER_METER]
+    }
+}
+
+fn fallback_tangent(n: Vec3) -> [f32; 4] {
+    let ref_axis = if n.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let t = ref_axis.cross(n).normalize_or_zero();
+    if t.length_squared() > 0.5 {
+        [t.x, t.y, t.z, 1.0]
+    } else {
+        [1.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn compute_triangle_tangent(p: [Vec3; 3], uv: [[f32; 2]; 3], n: Vec3) -> [f32; 4] {
+    let dp1 = p[1] - p[0];
+    let dp2 = p[2] - p[0];
+    let duv1 = Vec2::from(uv[1]) - Vec2::from(uv[0]);
+    let duv2 = Vec2::from(uv[2]) - Vec2::from(uv[0]);
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if det.abs() <= 1e-8 {
+        return fallback_tangent(n);
+    }
+    let inv = 1.0 / det;
+    let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * inv;
+    let raw_b = (dp2 * duv1.x - dp1 * duv2.x) * inv;
+    let ortho_t = (raw_t - n * n.dot(raw_t)).normalize_or_zero();
+    if ortho_t.length_squared() <= 0.5 {
+        return fallback_tangent(n);
+    }
+    let w = if n.cross(ortho_t).dot(raw_b) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    [ortho_t.x, ortho_t.y, ortho_t.z, w]
+}
+
+/// Rescales vertex UVs on primitive graybox meshes (`Plane3d`, `Cuboid`) to match world-space
+/// planar meter density (`0.25` tiles/m) and attaches analytic tangents for PBR normal mapping.
+fn apply_world_space_uvs_and_tangents(mut mesh: Mesh) -> Mesh {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).cloned()
+    else {
+        return mesh;
+    };
+    let Some(VertexAttributeValues::Float32x3(normals)) =
+        mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned()
+    else {
+        return mesh;
+    };
+
+    let mut uvs = Vec::with_capacity(positions.len());
+    let mut tangents = Vec::with_capacity(positions.len());
+    for (&p_arr, &n_arr) in positions.iter().zip(normals.iter()) {
+        let p = Vec3::from(p_arr);
+        let n = Vec3::from(n_arr).normalize_or_zero();
+        uvs.push(planar_world_uv(p, n));
+        let tangent = if n.y.abs() > 0.65 {
+            [1.0, 0.0, 0.0, if n.y >= 0.0 { -1.0 } else { 1.0 }]
+        } else if n.x.abs() > n.z.abs() {
+            [0.0, 0.0, 1.0, if n.x >= 0.0 { -1.0 } else { 1.0 }]
+        } else {
+            [1.0, 0.0, 0.0, if n.z >= 0.0 { 1.0 } else { -1.0 }]
+        };
+        tangents.push(tangent);
+    }
+
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
+    mesh
+}
+
 fn build_mesh_from_triangles(tris: &[MapTriangle]) -> Option<Mesh> {
     if tris.is_empty() {
         return None;
@@ -2000,22 +2084,23 @@ fn build_mesh_from_triangles(tris: &[MapTriangle]) -> Option<Mesh> {
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(tris.len() * 3);
+    let mut tangents: Vec<[f32; 4]> = Vec::with_capacity(tris.len() * 3);
     let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
 
     for tri in tris {
         let base = positions.len() as u32;
         let n = tri.normal;
-        for &p in &tri.positions {
-            positions.push(p.to_array());
+        let tri_uvs = [
+            planar_world_uv(tri.positions[0], n),
+            planar_world_uv(tri.positions[1], n),
+            planar_world_uv(tri.positions[2], n),
+        ];
+        let tangent = compute_triangle_tangent(tri.positions, tri_uvs, n);
+        for idx in 0..3 {
+            positions.push(tri.positions[idx].to_array());
             normals.push(n.to_array());
-            let uv = if n.y.abs() > 0.65 {
-                [p.x * 0.25, p.z * 0.25]
-            } else if n.x.abs() > n.z.abs() {
-                [p.z * 0.25, p.y * 0.25]
-            } else {
-                [p.x * 0.25, p.y * 0.25]
-            };
-            uvs.push(uv);
+            uvs.push(tri_uvs[idx]);
+            tangents.push(tangent);
         }
         indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
@@ -2027,17 +2112,28 @@ fn build_mesh_from_triangles(tris: &[MapTriangle]) -> Option<Mesh> {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
     mesh.insert_indices(Indices::U32(indices));
     Some(mesh)
+}
+
+#[derive(Clone, Copy)]
+enum SurfaceBatchKind {
+    Floor,
+    Wall,
+    Ceiling,
+    Ramp,
 }
 
 fn spawn_embedded_map_meshes(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &MapMaterials,
+    theme_mats: Option<&ActiveThemeMaterials>,
     map: &ParsedMap,
 ) {
     let mut floor_tris = Vec::new();
+    let mut ramp_tris = Vec::new();
     let mut wall_z_tris = Vec::new();
     let mut wall_x_tris = Vec::new();
     let mut ceiling_tris = Vec::new();
@@ -2047,8 +2143,10 @@ fn spawn_embedded_map_meshes(
             continue;
         }
         for &tri in &brush.triangles {
-            if tri.normal.y > 0.65 {
+            if tri.normal.y > 0.92 {
                 floor_tris.push(tri);
+            } else if tri.normal.y > 0.15 {
+                ramp_tris.push(tri);
             } else if tri.normal.y < -0.65 {
                 ceiling_tris.push(tri);
             } else if tri.normal.z.abs() >= tri.normal.x.abs() {
@@ -2059,81 +2157,136 @@ fn spawn_embedded_map_meshes(
         }
     }
 
-    let batches: [(&str, Vec<MapTriangle>, Handle<StandardMaterial>); 4] = [
-        ("Map Floor Geometry", floor_tris, mats.floor.clone()),
-        ("Map Wall Z Geometry", wall_z_tris, mats.wall_z.clone()),
-        ("Map Wall X Geometry", wall_x_tris, mats.wall_x.clone()),
-        ("Map Ceiling Geometry", ceiling_tris, mats.ceiling.clone()),
+    let floor_mat = theme_mats
+        .map(|t| t.floor.clone())
+        .unwrap_or_else(|| mats.floor.clone());
+    let wall_z_mat = theme_mats
+        .map(|t| t.wall.clone())
+        .unwrap_or_else(|| mats.wall_z.clone());
+    let wall_x_mat = theme_mats
+        .map(|t| t.wall.clone())
+        .unwrap_or_else(|| mats.wall_x.clone());
+    let ceiling_mat = theme_mats
+        .map(|t| t.ceiling.clone())
+        .unwrap_or_else(|| mats.ceiling.clone());
+    let ramp_mat = theme_mats
+        .map(|t| t.ramp.clone())
+        .unwrap_or_else(|| mats.floor.clone());
+
+    let batches: [(&str, SurfaceBatchKind, Vec<MapTriangle>, Handle<StandardMaterial>); 5] = [
+        ("Map Floor Geometry", SurfaceBatchKind::Floor, floor_tris, floor_mat),
+        ("Map Ramp Geometry", SurfaceBatchKind::Ramp, ramp_tris, ramp_mat),
+        ("Map Wall Z Geometry", SurfaceBatchKind::Wall, wall_z_tris, wall_z_mat),
+        ("Map Wall X Geometry", SurfaceBatchKind::Wall, wall_x_tris, wall_x_mat),
+        ("Map Ceiling Geometry", SurfaceBatchKind::Ceiling, ceiling_tris, ceiling_mat),
     ];
 
-    for (label, tris, mat) in batches {
+    for (label, kind, tris, mat) in batches {
         if let Some(mesh) = build_mesh_from_triangles(&tris) {
-            commands.spawn((
+            let mut entity = commands.spawn((
                 Name::new(label),
                 MapGeometryEntity,
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(mat),
                 Transform::IDENTITY,
             ));
+            match kind {
+                SurfaceBatchKind::Floor => {
+                    entity.insert(FloorSurface);
+                }
+                SurfaceBatchKind::Wall => {
+                    entity.insert(WallSurface);
+                }
+                SurfaceBatchKind::Ceiling => {
+                    entity.insert(CeilingSurface);
+                }
+                SurfaceBatchKind::Ramp => {
+                    entity.insert(RampSurface);
+                }
+            }
         }
     }
 }
 
-fn spawn_fallback_graybox(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &MapMaterials) {
+fn spawn_fallback_graybox(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    mats: &MapMaterials,
+    theme_mats: Option<&ActiveThemeMaterials>,
+) {
     let half_w = ARENA_WIDTH * 0.5;
     let half_d = ARENA_DEPTH * 0.5;
     let half_h = WALL_HEIGHT * 0.5;
     let half_t = FALLBACK_WALL_THICKNESS * 0.5;
 
+    let floor_mat = theme_mats
+        .map(|t| t.floor.clone())
+        .unwrap_or_else(|| mats.floor.clone());
+    let wall_z_mat = theme_mats
+        .map(|t| t.wall.clone())
+        .unwrap_or_else(|| mats.wall_z.clone());
+    let wall_x_mat = theme_mats
+        .map(|t| t.wall.clone())
+        .unwrap_or_else(|| mats.wall_x.clone());
+
+    let floor_mesh = meshes.add(apply_world_space_uvs_and_tangents(
+        Plane3d::default().mesh().size(ARENA_WIDTH, ARENA_DEPTH).into(),
+    ));
     commands.spawn((
         Name::new("Graybox Floor"),
         MapGeometryEntity,
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(ARENA_WIDTH, ARENA_DEPTH))),
-        MeshMaterial3d(mats.floor.clone()),
+        FloorSurface,
+        Mesh3d(floor_mesh),
+        MeshMaterial3d(floor_mat),
         Transform::IDENTITY,
     ));
 
-    let ns_wall_mesh = meshes.add(Cuboid::new(
-        ARENA_WIDTH + FALLBACK_WALL_THICKNESS * 2.0,
-        WALL_HEIGHT,
-        FALLBACK_WALL_THICKNESS,
+    let ns_wall_mesh = meshes.add(apply_world_space_uvs_and_tangents(
+        Cuboid::new(
+            ARENA_WIDTH + FALLBACK_WALL_THICKNESS * 2.0,
+            WALL_HEIGHT,
+            FALLBACK_WALL_THICKNESS,
+        )
+        .into(),
     ));
-    let ew_wall_mesh = meshes.add(Cuboid::new(
-        FALLBACK_WALL_THICKNESS,
-        WALL_HEIGHT,
-        ARENA_DEPTH,
+    let ew_wall_mesh = meshes.add(apply_world_space_uvs_and_tangents(
+        Cuboid::new(FALLBACK_WALL_THICKNESS, WALL_HEIGHT, ARENA_DEPTH).into(),
     ));
 
     // North (front, -Z)
     commands.spawn((
         Name::new("Graybox Wall North"),
         MapGeometryEntity,
+        WallSurface,
         Mesh3d(ns_wall_mesh.clone()),
-        MeshMaterial3d(mats.wall_z.clone()),
+        MeshMaterial3d(wall_z_mat),
         Transform::from_xyz(0.0, half_h, -(half_d + half_t)),
     ));
     // South (back, +Z)
     commands.spawn((
         Name::new("Graybox Wall South"),
         MapGeometryEntity,
+        WallSurface,
         Mesh3d(ns_wall_mesh),
-        MeshMaterial3d(mats.wall_x.clone()),
+        MeshMaterial3d(wall_x_mat.clone()),
         Transform::from_xyz(0.0, half_h, half_d + half_t),
     ));
     // West (left, -X)
     commands.spawn((
         Name::new("Graybox Wall West"),
         MapGeometryEntity,
+        WallSurface,
         Mesh3d(ew_wall_mesh.clone()),
-        MeshMaterial3d(mats.wall_x.clone()),
+        MeshMaterial3d(wall_x_mat.clone()),
         Transform::from_xyz(-(half_w + half_t), half_h, 0.0),
     ));
     // East (right, +X)
     commands.spawn((
         Name::new("Graybox Wall East"),
         MapGeometryEntity,
+        WallSurface,
         Mesh3d(ew_wall_mesh),
-        MeshMaterial3d(mats.wall_x.clone()),
+        MeshMaterial3d(wall_x_mat),
         Transform::from_xyz(half_w + half_t, half_h, 0.0),
     ));
 }
@@ -2142,23 +2295,26 @@ fn spawn_map_for_scenario(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &MapMaterials,
+    theme_mats: Option<&ActiveThemeMaterials>,
     scenario: &LoadedScenario,
 ) -> ActiveMapBounds {
     let bounds = resolve_active_map_bounds(scenario);
     if let Some(parsed_map) = scenario.embedded_map.as_ref()
         && parsed_map.visible_brush_count() > 0
     {
-        spawn_embedded_map_meshes(commands, meshes, mats, parsed_map);
+        spawn_embedded_map_meshes(commands, meshes, mats, theme_mats, parsed_map);
     } else {
-        spawn_fallback_graybox(commands, meshes, mats);
+        spawn_fallback_graybox(commands, meshes, mats, theme_mats);
     }
     bounds
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn setup_map_for_initial_scenario(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    theme_mats: Option<Res<ActiveThemeMaterials>>,
     scenario: Res<LoadedScenario>,
     mut map_bounds: ResMut<ActiveMapBounds>,
     mut camera: Option<Single<(&mut Transform, &mut CameraLook), With<Camera3d>>>,
@@ -2186,7 +2342,13 @@ pub(crate) fn setup_map_for_initial_scenario(
         }),
     };
 
-    let resolved = spawn_map_for_scenario(&mut commands, &mut meshes, &mats, &scenario);
+    let resolved = spawn_map_for_scenario(
+        &mut commands,
+        &mut meshes,
+        &mats,
+        theme_mats.as_deref(),
+        &scenario,
+    );
     if let Some(ref mut cam) = camera {
         let (tf, look) = &mut **cam;
         apply_camera_spawn(tf, look, resolved.player_camera_pos, resolved.player_look);
@@ -2203,6 +2365,7 @@ pub(crate) fn reload_map_on_scenario_change(
     scenario: Res<LoadedScenario>,
     mut meshes: ResMut<Assets<Mesh>>,
     mats: Res<MapMaterials>,
+    theme_mats: Option<Res<ActiveThemeMaterials>>,
     mut map_bounds: ResMut<ActiveMapBounds>,
     existing_geometry: Query<Entity, With<MapGeometryEntity>>,
     mut camera: Option<Single<(&mut Transform, &mut CameraLook), With<Camera3d>>>,
@@ -2215,7 +2378,13 @@ pub(crate) fn reload_map_on_scenario_change(
         commands.entity(entity).despawn();
     }
 
-    let resolved = spawn_map_for_scenario(&mut commands, &mut meshes, &mats, &scenario);
+    let resolved = spawn_map_for_scenario(
+        &mut commands,
+        &mut meshes,
+        &mats,
+        theme_mats.as_deref(),
+        &scenario,
+    );
     if let Some(ref mut cam) = camera {
         let (tf, look) = &mut **cam;
         apply_camera_spawn(tf, look, resolved.player_camera_pos, resolved.player_look);

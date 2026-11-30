@@ -29,6 +29,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "mouse",
     "bevy_color",
     "bevy_image",
+    "png",
     "bevy_mesh",
     "bevy_shader",
     "bevy_material",
@@ -44,6 +45,10 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_picking",
     "ui_picking",
 ] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+steamworks = "0.13"
 
 # Optimize dependencies in dev mode so 3D rendering runs smoothly,
 # while keeping your own code fast to compile.

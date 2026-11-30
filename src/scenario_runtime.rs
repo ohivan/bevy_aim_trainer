@@ -1,16 +1,23 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bevy::ecs::system::SystemParam;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
+use crate::benchmark_ui::BenchmarkUiState;
 use crate::bot_movement::{BotDodgeRng, CM_TO_METERS, InterpolatedTranslation, init_dodge_state};
 use crate::map_loader::{ActiveMapBounds, MapCollider};
 use crate::player_camera::{rotate_camera, toggle_cursor_lock};
 use crate::sce_parser::{
-    HitboxShape, LoadedScenario, TargetBotConfig, WeaponCategory, WeaponConfig,
+    DEFAULT_SCENARIOS_DIR, HitboxShape, LoadedScenario, SceParseError, TargetBotConfig,
+    WeaponCategory, WeaponConfig, load_scenario_from_file,
 };
-use crate::scenario_selector::{ScenarioChanged, ScenarioSelectorState};
+use crate::steam_workshop::{
+    discover_steam_scenario_dirs, find_sce_files_in_dir, normalize_scenario_key,
+};
 use crate::{ARENA_DEPTH, ARENA_WIDTH, WALL_HEIGHT};
 
 pub const DEFAULT_RUN_DURATION_SECS: f32 = 60.0;
@@ -38,9 +45,135 @@ pub(crate) const CROSSHAIR_HIT_FLASH_COLOR: Color = Color::srgb(1.0, 0.92, 0.25)
 /// health regen/decay, scoring, and HUD.
 pub struct ScenarioRuntimePlugin;
 
+/// Message emitted whenever the active scenario changes and map/targets/stats must reload.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct ScenarioChanged;
+
+/// Fast local `.sce` path index spanning `test_scenarios/` plus discovered Steam Workshop
+/// (`824270`) and KovaaK's install folders on Linux, Windows, and macOS.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct ScenarioCatalog {
+    paths_by_key: HashMap<String, PathBuf>,
+}
+
+impl ScenarioCatalog {
+    /// Auto-scans `test_scenarios/` and any locally installed Steam Workshop / KovaaK's
+    /// scenario folders, indexing `.sce` files by normalized name without eagerly parsing them.
+    pub fn discover_local() -> Self {
+        let mut dirs = vec![PathBuf::from(DEFAULT_SCENARIOS_DIR)];
+        dirs.extend(discover_steam_scenario_dirs());
+        Self::from_dirs(&dirs)
+    }
+
+    /// Indexes all `.sce` files found across `dirs` (earlier directories take priority).
+    pub fn from_dirs(dirs: &[PathBuf]) -> Self {
+        let mut catalog = Self::default();
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = find_sce_files_in_dir(dir, 3);
+            files.sort();
+            for path in files {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let key = normalize_scenario_key(stem);
+                    catalog.paths_by_key.entry(key).or_insert(path);
+                }
+            }
+        }
+        catalog
+    }
+
+    /// Registers or updates a `.sce` path for `scenario_name` (and its filename stem).
+    pub fn register_path(&mut self, scenario_name: &str, path: PathBuf) {
+        let key = normalize_scenario_key(scenario_name);
+        if !key.is_empty() {
+            self.paths_by_key.insert(key, path.clone());
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let stem_key = normalize_scenario_key(stem);
+            if !stem_key.is_empty() {
+                self.paths_by_key.entry(stem_key).or_insert(path);
+            }
+        }
+    }
+
+    /// Returns the local `.sce` file path matching `scenario_name`, if installed.
+    pub fn get_path(&self, scenario_name: &str) -> Option<&PathBuf> {
+        let key = normalize_scenario_key(scenario_name);
+        self.paths_by_key.get(&key)
+    }
+
+    /// Returns `true` if a local `.sce` file matching `scenario_name` is indexed.
+    pub fn contains(&self, scenario_name: &str) -> bool {
+        self.get_path(scenario_name).is_some()
+    }
+
+    /// Parses and returns the [`LoadedScenario`] for `scenario_name` from disk.
+    pub fn load_by_name(&self, scenario_name: &str) -> Result<LoadedScenario, SceParseError> {
+        let path = self.get_path(scenario_name).ok_or_else(|| SceParseError {
+            message: format!("scenario '{scenario_name}' is not installed locally"),
+        })?;
+        load_scenario_from_file(path)
+    }
+
+    /// Loads the first valid initial scenario from `test_scenarios/` (alphabetical),
+    /// falling back to the first indexed local scenario or the built-in default fallback.
+    pub fn load_initial_scenario(&self) -> LoadedScenario {
+        let default_dir = Path::new(DEFAULT_SCENARIOS_DIR);
+        if default_dir.is_dir() {
+            let mut default_files = find_sce_files_in_dir(default_dir, 0);
+            default_files.sort_by(|a, b| {
+                a.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(
+                        &b.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                    )
+            });
+            for path in default_files {
+                if let Ok(scenario) = load_scenario_from_file(&path) {
+                    return scenario;
+                }
+            }
+        }
+
+        let mut all_paths: Vec<&PathBuf> = self.paths_by_key.values().collect();
+        all_paths.sort();
+        for path in all_paths {
+            if let Ok(scenario) = load_scenario_from_file(path) {
+                return scenario;
+            }
+        }
+
+        LoadedScenario::default_fallback()
+    }
+}
+
 impl Plugin for ScenarioRuntimePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RunStats>()
+        if !app.world().contains_resource::<ScenarioCatalog>() {
+            let catalog = ScenarioCatalog::discover_local();
+            if !app.world().contains_resource::<LoadedScenario>() {
+                let initial = catalog.load_initial_scenario();
+                app.insert_resource(initial);
+            }
+            app.insert_resource(catalog);
+        } else if !app.world().contains_resource::<LoadedScenario>() {
+            let initial = app
+                .world()
+                .resource::<ScenarioCatalog>()
+                .load_initial_scenario();
+            app.insert_resource(initial);
+        }
+
+        app.add_message::<ScenarioChanged>()
+            .add_message::<RunCompleted>()
+            .init_resource::<RunStats>()
             .init_resource::<WeaponState>()
             .init_resource::<CrosshairHitFlash>()
             .init_resource::<TargetRng>()
@@ -103,6 +236,16 @@ impl Target {
     pub fn half_height(&self) -> f32 {
         self.shape.half_height()
     }
+}
+
+/// Message emitted once when a scenario run finishes (`time_remaining` reaches `0.0`).
+#[derive(Message, Debug, Clone)]
+pub struct RunCompleted {
+    pub scenario_name: String,
+    pub score: f32,
+    pub accuracy: f32,
+    pub shots_fired: u32,
+    pub shots_hit: u32,
 }
 
 /// Active run state and performance metrics.
@@ -179,6 +322,7 @@ pub(crate) struct TargetAssets {
     pub(crate) shape: HitboxShape,
     pub(crate) mesh: Handle<Mesh>,
     pub(crate) base_material: Handle<StandardMaterial>,
+    pub(crate) look_at_material: Handle<StandardMaterial>,
     pub(crate) hit_flash_material: Handle<StandardMaterial>,
 }
 
@@ -907,6 +1051,11 @@ pub(crate) fn setup_targets(
             perceptual_roughness: 0.35,
             ..default()
         }),
+        look_at_material: materials.add(StandardMaterial {
+            base_color: TARGET_BASE_COLOR,
+            perceptual_roughness: 0.35,
+            ..default()
+        }),
         hit_flash_material: materials.add(StandardMaterial {
             base_color: TARGET_HIT_FLASH_COLOR,
             emissive: LinearRgba::rgb(1.8, 1.5, 0.35),
@@ -989,7 +1138,7 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
                 (
                     Name::new("Scenario HUD"),
                     ScenarioHudText,
-                    Text::new(format!("{} [Tab]", scenario.name)),
+                    Text::new(scenario.name.clone()),
                     TextFont {
                         font_size: FontSize::Px(20.0),
                         ..default()
@@ -1026,6 +1175,15 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
                     },
                     TextColor(Color::WHITE),
                 ),
+                (
+                    Name::new("HUD Shortcuts Hint"),
+                    Text::new("[Tab] Benchmarks"),
+                    TextFont {
+                        font_size: FontSize::Px(15.0),
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.66, 0.72, 0.82)),
+                ),
             ],
         )],
     ));
@@ -1055,7 +1213,7 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
             BackgroundColor(Color::srgba(0.05, 0.07, 0.10, 0.88)),
             children![(
                 Name::new("Finished Banner Text"),
-                Text::new("Time's Up - Press R to Restart or Tab for Scenarios"),
+                Text::new("Time's Up - Press R to Restart or Tab for Benchmarks"),
                 TextFont {
                     font_size: FontSize::Px(26.0),
                     ..default()
@@ -1066,14 +1224,27 @@ fn setup_hud(mut commands: Commands, scenario: Res<LoadedScenario>) {
     ));
 }
 
-fn tick_run_timer(
+#[derive(SystemParam)]
+pub(crate) struct OverlayStates<'w> {
+    benchmark_ui: Option<Res<'w, BenchmarkUiState>>,
+}
+
+impl OverlayStates<'_> {
+    fn any_open(&self) -> bool {
+        self.benchmark_ui.as_ref().is_some_and(|b| b.open)
+    }
+}
+
+pub(crate) fn tick_run_timer(
     time: Res<Time>,
     cursor_options: Single<&CursorOptions, With<PrimaryWindow>>,
-    selector_state: Option<Res<ScenarioSelectorState>>,
+    overlays: OverlayStates,
+    scenario: Res<LoadedScenario>,
     mut run_stats: ResMut<RunStats>,
+    mut run_completed: MessageWriter<RunCompleted>,
 ) {
     if cursor_options.grab_mode != CursorGrabMode::Locked
-        || selector_state.is_some_and(|s| s.open)
+        || overlays.any_open()
         || run_stats.finished
     {
         return;
@@ -1083,6 +1254,13 @@ fn tick_run_timer(
     if run_stats.time_remaining <= 0.0 {
         run_stats.time_remaining = 0.0;
         run_stats.finished = true;
+        run_completed.write(RunCompleted {
+            scenario_name: scenario.name.clone(),
+            score: run_stats.score,
+            accuracy: run_stats.accuracy_percent(),
+            shots_fired: run_stats.shots_fired,
+            shots_hit: run_stats.shots_hit,
+        });
     }
 }
 
@@ -1093,7 +1271,7 @@ fn tick_target_health(
     mut commands: Commands,
     time: Res<Time>,
     cursor_options: Single<&CursorOptions, With<PrimaryWindow>>,
-    selector_state: Option<Res<ScenarioSelectorState>>,
+    overlays: OverlayStates,
     run_stats: Res<RunStats>,
     scenario: Res<LoadedScenario>,
     map_bounds: Res<ActiveMapBounds>,
@@ -1103,7 +1281,7 @@ fn tick_target_health(
     mut targets: Query<(Entity, &Transform, &mut Target), Without<Camera3d>>,
 ) {
     if cursor_options.grab_mode != CursorGrabMode::Locked
-        || selector_state.is_some_and(|s| s.open)
+        || overlays.any_open()
         || run_stats.finished
     {
         return;
@@ -1204,7 +1382,7 @@ pub(crate) fn handle_shooting(
     time: Res<Time>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     cursor_options: Single<&CursorOptions, With<PrimaryWindow>>,
-    selector_state: Option<Res<ScenarioSelectorState>>,
+    overlays: OverlayStates,
     camera_transform: Single<&Transform, With<Camera3d>>,
     scenario: Res<LoadedScenario>,
     map_bounds: Res<ActiveMapBounds>,
@@ -1226,7 +1404,7 @@ pub(crate) fn handle_shooting(
     >,
 ) {
     if cursor_options.grab_mode != CursorGrabMode::Locked
-        || selector_state.is_some_and(|s| s.open)
+        || overlays.any_open()
         || run_stats.finished
     {
         // Clear any residual shot cooldown while paused/unlocked so returning to play never drops clicks.
@@ -1408,6 +1586,7 @@ pub(crate) fn handle_shooting(
 pub(crate) fn handle_reset(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
+    benchmark_ui: Option<Res<BenchmarkUiState>>,
     mut scenario_changed: MessageReader<ScenarioChanged>,
     scenario: Res<LoadedScenario>,
     map_bounds: Res<ActiveMapBounds>,
@@ -1422,7 +1601,8 @@ pub(crate) fn handle_reset(
     targets: Query<Entity, With<Target>>,
 ) {
     let switched = scenario_changed.read().count() > 0;
-    if !keys.just_pressed(KeyCode::KeyR) && !switched {
+    let manual_reset = keys.just_pressed(KeyCode::KeyR) && !benchmark_ui.is_some_and(|b| b.open);
+    if !manual_reset && !switched {
         return;
     }
 
@@ -1505,7 +1685,7 @@ fn update_hud(
     if scenario_dirty || score_dirty || accuracy_dirty || time_dirty {
         for (mut text, is_scenario, is_score, is_accuracy, is_time) in &mut hud_texts {
             if is_scenario && scenario_dirty {
-                let next = format!("{} [Tab]", scenario.name);
+                let next = scenario.name.clone();
                 if text.0 != next {
                     text.0 = next;
                 }

@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "id": "example_benchmark",
+  "name": "Example Aim Benchmark",
+  "abbreviation": "EX",
+  "color": "#58a6ff",
+  "spreadsheet_url": null,
+  "date_added": "2026-01-01",
+  "last_updated": null,
+  "rank_calculation": "basic",
+  "source_rank_calculation": "basic",
+  "difficulties": [
+    {
+      "name": "Standard",
+      "kovaaks_benchmark_id": 0,
+      "sharecode": null,
+      "ranks": [
+        {
+          "name": "Bronze",
+          "color": "#cd7f32",
+          "energy_threshold": 100.0
+        },
+        {
+          "name": "Silver",
+          "color": "#c0c0c0",
+          "energy_threshold": 200.0
+        },
+        {
+          "name": "Gold",
+          "color": "#ffd700",
+          "energy_threshold": 300.0
+        }
+      ],
+      "energy_lower_offset": 0.0,
+      "uncapped_energy": false,
+      "scenario_selection": null,
+      "categories": [
+        {
+          "name": "Clicking",
+          "color": "#cc0000",
+          "subcategories": [
+            {
+              "name": "Static",
+              "color": "#e06666",
+              "scenarios": [
+                {
+                  "name": "1w6ts reload",
+                  "leaderboard_id": null,
+                  "thresholds": [80.0, 100.0, 120.0]
+                },
+                {
+                  "name": "ww3t Voltaic",
+                  "leaderboard_id": null,
+                  "thresholds": [90.0, 110.0, 130.0]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Tracking",
+          "color": "#1155cc",
+          "subcategories": [
+            {
+              "name": "Smooth",
+              "color": "#3c78d8",
+              "scenarios": [
+                {
+                  "name": "Smoothbot Voltaic",
+                  "leaderboard_id": null,
+                  "thresholds": [2000.0, 2600.0, 3200.0]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

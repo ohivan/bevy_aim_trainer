@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use bevy::render::view::{DebandDither, Msaa, Tonemapping};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
-use crate::scenario_selector::ScenarioSelectorState;
+use crate::benchmark_ui::BenchmarkUiState;
 
 const CM_PER_INCH: f32 = 2.54;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
@@ -131,10 +131,10 @@ pub(crate) fn spawn_player_camera(mut commands: Commands) {
 pub fn toggle_cursor_lock(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
-    selector_state: Option<Res<ScenarioSelectorState>>,
+    benchmark_ui: Option<Res<BenchmarkUiState>>,
     mut cursor_options: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    if selector_state.is_some_and(|s| s.open) {
+    if benchmark_ui.is_some_and(|b| b.open) {
         return;
     }
 
