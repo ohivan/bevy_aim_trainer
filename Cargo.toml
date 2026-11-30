@@ -1,0 +1,15 @@
+[package]
+name = "bevy_aim_trainer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20", features = ["dynamic_linking"] }
+
+# Optimize dependencies in dev mode so 3D rendering runs smoothly,
+# while keeping your own code fast to compile.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
